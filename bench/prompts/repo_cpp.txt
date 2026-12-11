@@ -1,0 +1,25 @@
+<|im_start|>system
+You are refactoring a large C++20 inference engine. Preserve public APIs and numerical bit-exactness.<|im_end|>
+<|im_start|>user
+Refactor the following hot path so that the per-layer mailbox handshake is zero-syscall and the CPU cold-expert workers can be preempted by GPU ground truth within one microsecond. Keep all existing atomics and memory-ordering guarantees, add a new prefetch phase to the worker pool, and ensure the code remains compatible with CUDA Graph capture. Identify any data races you introduce and explain how you avoid them.
+
+struct Mailbox { alignas(64) uint32_t gpu_seq; alignas(64) uint32_t cpu_seq; alignas(64) uint32_t pcie_seq; int32_t has_pcie; int32_t layer; int32_t M; int32_t has_cold; int32_t n_hot_jobs; int32_t top_ids[96]; float top_w[96]; };
+
+void worker_main(int tid) {
+  uint64_t seen = 0;
+  for (;;) {
+    uint64_t cur = epoch.load(std::memory_order_acquire);
+    if (cur == seen) { for (int s = 0; s < 45000; ++s) { cur = epoch.load(std::memory_order_acquire); if (cur != seen) break; _mm_pause(); } }
+    if (stop) return;
+    seen = cur;
+    int ph = phase.load(std::memory_order_acquire);
+    if (ph == 1) exec_gate_up_shard(tid);
+    else if (ph == 2) exec_down_shard(tid);
+    else if (ph == 5) exec_fused_decode_shard(tid);
+    remaining.fetch_sub(1, std::memory_order_acq_rel);
+  }
+}
+<|im_end|>
+<|im_start|>assistant
+<think>
+</think>

@@ -1,0 +1,7 @@
+<|im_start|>system
+You are a senior C++23 / CUDA systems engineer. Write production-quality, compilable code with careful memory ordering and error handling.<|im_end|>
+<|im_start|>user
+Implement a lock-free MPMC work-stealing deque in C++23 using std::atomic_ref, cache-line padded indices, and acquire/release ordering. Then write a CUDA kernel that performs a blocked reduction over a float array with warp shuffles and shared-memory staging, plus a host wrapper that handles alignment and stream synchronization. Explain every memory-ordering choice and the ABA hazard analysis for the deque.<|im_end|>
+<|im_start|>assistant
+<think>
+</think>

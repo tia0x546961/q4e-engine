@@ -1,9 +1,11 @@
 #include "q4e/engine.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -85,6 +87,10 @@ int main(int argc, char** argv) {
     bool debug = false;
     bool step_by_step = false;
     bool warmup = false;
+    std::string bench_suite;
+    std::string bench_out;
+    int  bench_reps = 3;
+    uint64_t seed = 42;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -129,12 +135,112 @@ int main(int argc, char** argv) {
         else if (a == "--warmup") warmup = true;
         else if (a == "--force-gpu-moe") opts.force_gpu_moe = true;
         else if (a == "--no-mailbox") opts.use_mapped_sync = false;
+        else if (a == "--seed" && i + 1 < argc) seed = std::strtoull(argv[++i], nullptr, 10);
+        else if (a == "--bench" && i + 1 < argc) bench_suite = argv[++i];
+        else if (a == "--bench-reps" && i + 1 < argc) bench_reps = std::atoi(argv[++i]);
+        else if (a == "--bench-out" && i + 1 < argc) bench_out = argv[++i];
     }
 
     try {
         q4e::Qwen4Engine eng;
         eng.load(opts);
         eng.set_debug_layer_norms(debug);
+
+        // ---- In-process A/B bench suite: load model ONCE, sweep prompts x reps ----
+        if (!bench_suite.empty()) {
+            struct BenchRow {
+                std::string name; float temp = 0.6f; int warmup = 64; int max_tok = 512;
+                uint64_t seed = 42; std::string prompt_file;
+            };
+            std::vector<BenchRow> rows;
+            {
+                std::ifstream bf(bench_suite);
+                if (!bf) { fprintf(stderr, "FATAL: cannot open bench suite %s\n", bench_suite.c_str()); return 1; }
+                std::string line;
+                while (std::getline(bf, line)) {
+                    while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+                    if (line.empty() || line[0] == '#') continue;
+                    std::vector<std::string> f;
+                    std::stringstream ss(line);
+                    std::string tok;
+                    while (std::getline(ss, tok, '|')) f.push_back(tok);
+                    if (f.size() < 6) { fprintf(stderr, "[bench] skip malformed line: %s\n", line.c_str()); continue; }
+                    BenchRow r;
+                    r.name        = f[0];
+                    r.temp        = std::strtof(f[1].c_str(), nullptr);
+                    r.warmup      = std::atoi(f[2].c_str());
+                    r.max_tok     = std::atoi(f[3].c_str());
+                    r.seed        = std::strtoull(f[4].c_str(), nullptr, 10);
+                    r.prompt_file = f[5];
+                    rows.push_back(r);
+                }
+            }
+            if (rows.empty()) { fprintf(stderr, "FATAL: empty bench suite\n"); return 1; }
+
+            struct Agg { std::string name; std::vector<double> tps; std::vector<double> acc; };
+            std::vector<Agg> aggs(rows.size());
+
+            for (size_t ri = 0; ri < rows.size(); ++ri) {
+                const BenchRow& r = rows[ri];
+                aggs[ri].name = r.name;
+                std::ifstream pf(r.prompt_file);
+                if (!pf) { fprintf(stderr, "FATAL: cannot open prompt %s\n", r.prompt_file.c_str()); return 1; }
+                std::string prompt_text((std::istreambuf_iterator<char>(pf)), std::istreambuf_iterator<char>());
+                for (int rep = 0; rep < bench_reps; ++rep) {
+                    eng.reset_state();
+                    auto ids = eng.tokenizer().encode(prompt_text, true);
+                    if (r.warmup > 0) {
+                        q4e::SamplingParams wp;
+                        wp.temperature = 0.0f;
+                        wp.max_tokens  = r.warmup;
+                        wp.seed        = r.seed;
+                        (void)eng.generate(ids, wp);
+                        eng.reset_state();
+                    }
+                    q4e::SamplingParams sp;
+                    sp.temperature = r.temp;
+                    sp.max_tokens  = r.max_tok;
+                    sp.seed        = r.seed;
+                    q4e::StepTiming st{};
+                    (void)eng.generate(ids, sp, &st);
+                    double tps = st.decode_ms > 0.0 ? (double)st.decode_tokens / (st.decode_ms * 1e-3) : 0.0;
+                    double pre_tps = st.prefill_ms > 0.0 ? (double)st.prefill_tokens / (st.prefill_ms * 1e-3) : 0.0;
+                    double acc = st.mtp_drafts ? 100.0 * (double)st.mtp_accepted / (double)st.mtp_drafts : 0.0;
+                    fprintf(stderr,
+                            "[bench] name=%-10s temp=%.2f rep=%d seed=%llu prompt=%d prefill=%d@%.1ftps decode=%d@%.2fms tokps=%.2f accept=%.1f%% lookup=%llu/%llu coldskip=%.1f%%\n",
+                            r.name.c_str(), (double)r.temp, rep, (unsigned long long)r.seed,
+                            (int)ids.size(), st.prefill_tokens, pre_tps,
+                            st.decode_tokens, st.decode_ms, tps, acc,
+                            (unsigned long long)st.lookup_accepted, (unsigned long long)st.lookup_drafts,
+                            (st.cpu_expert_hits + st.cold_skipped) > 0
+                                ? 100.0 * (double)st.cold_skipped / (double)(st.cpu_expert_hits + st.cold_skipped) : 0.0);
+                    fflush(stderr);
+                    aggs[ri].tps.push_back(tps);
+                    if (st.mtp_drafts) aggs[ri].acc.push_back(acc);
+                }
+            }
+
+            std::ofstream bout;
+            if (!bench_out.empty()) {
+                bout.open(bench_out);
+                bout << "name,mean_tokps,std_tokps,mean_accept\n";
+            }
+            printf("\n[bench-summary]\n");
+            for (const auto& a : aggs) {
+                double mean = 0.0, sd = 0.0;
+                for (double v : a.tps) mean += v;
+                if (!a.tps.empty()) mean /= (double)a.tps.size();
+                for (double v : a.tps) sd += (v - mean) * (v - mean);
+                if (a.tps.size() > 1) sd = std::sqrt(sd / (double)(a.tps.size() - 1));
+                double am = 0.0;
+                for (double v : a.acc) am += v;
+                if (!a.acc.empty()) am /= (double)a.acc.size();
+                printf("  %-10s tokps=%.2f ± %.2f | accept=%.1f%%\n", a.name.c_str(), mean, sd, am);
+                if (bout) bout << a.name << "," << mean << "," << sd << "," << am << "\n";
+            }
+            fflush(stdout);
+            return 0;
+        }
 
         if (!calibrate_out.empty()) {
             auto corpus = build_calibration_corpus();

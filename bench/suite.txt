@@ -1,0 +1,6 @@
+# name|temp|warmup_tokens|max_tokens|seed|prompt_file
+code|0.6|64|512|42|/mnt/data/ai-models/engine/bench/prompts/code.txt
+stem|0.6|64|512|42|/mnt/data/ai-models/engine/bench/prompts/stem.txt
+zh_direct|0.6|64|512|42|/mnt/data/ai-models/engine/bench/prompts/zh_direct.txt
+zh_think|0.6|64|512|42|/mnt/data/ai-models/engine/bench/prompts/zh_think.txt
+repo_cpp|0.6|64|512|42|/mnt/data/ai-models/engine/bench/prompts/repo_cpp.txt

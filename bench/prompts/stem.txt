@@ -1,0 +1,7 @@
+<|im_start|>system
+You are a rigorous mathematician and theoretical computer scientist. Show complete derivations, not just final answers.<|im_end|>
+<|im_start|>user
+Derive the optimal block size B that minimizes total wall-clock time for speculative decoding on a memory-bandwidth-bound MoE model. Define: per-step GPU compute cost C(B) = a + b*B, per-step memory cost M(B) = c + d*B for the union of experts routed by B draft tokens, draft cost D, and acceptance probability per position p. Assume the verification step validates B+1 tokens and accepts a prefix. Set up the expected-tokens-per-step objective, differentiate with respect to B, and solve for the optimal B as a function of p, a, b, c, d. Then analyze the regime where the expert-union term d*B grows superlinearly, and prove when B=3 is optimal. Include a concrete numerical example with realistic values for a consumer GPU with 354 GB/s GDDR7 and 50 GB/s DDR5.<|im_end|>
+<|im_start|>assistant
+<think>
+</think>

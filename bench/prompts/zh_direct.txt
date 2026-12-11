@@ -1,0 +1,5 @@
+<|im_start|>user
+请详细解释 MoE 混合专家模型在 8GB 显存显卡与 32GB DDR5 内存异构推理时的瓶颈来源。要求从算术强度、GDDR7 与 DDR5 带宽差异、PCIe Gen4 x8 传输延迟、以及投机解码验证阶段专家并集膨胀四个维度展开，并给出在 Decode 与 Prefill 两个阶段分别应该采用什么调度策略。最后分析为什么把冷专家放在 CPU 上用 AVX-512 VNNI 计算比通过 PCIe 搬到 GPU 更快。<|im_end|>
+<|im_start|>assistant
+<think>
+</think>
