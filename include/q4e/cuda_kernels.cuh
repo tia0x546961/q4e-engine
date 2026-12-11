@@ -202,6 +202,7 @@ void gpu_moe_router_topk(const float* logits, int32_t* top_ids, float* top_weigh
 // ============================================================================
 static constexpr int MAX_DEC_M     = 12;
 static constexpr int MAX_HOT_SLOTS = MAX_DEC_M * 8; // 96
+static constexpr int MAX_PF_COLD   = 5;             // L3 prefetch cap per layer (5 x 1.625 MiB < 13.5 MiB safe L3)
 
 struct alignas(64) MoeMailboxSlot {
     alignas(64) uint32_t gpu_seq;       // GPU stores seq (st.release.sys) after filling inputs
@@ -216,6 +217,10 @@ struct alignas(64) MoeMailboxSlot {
     float    top_w[MAX_DEC_M * 8];      // [M, 8]
     alignas(64) float mixed_x[MAX_DEC_M * 2048];// [M, 2048]
     alignas(64) float cpu_out[MAX_DEC_M * 2048];// [M, 2048]
+    // ---- P0 cross-layer L3 prefetch hint (written by GPU one layer ahead) ----
+    alignas(64) uint32_t prefetch_seq;          // GPU stores seq (st.release.sys) after hint is valid
+    int32_t  n_prefetch_cold;                   // 0 .. MAX_PF_COLD
+    int32_t  prefetch_eids[MAX_PF_COLD];        // predicted cold expert ids (hot experts already filtered)
 };
 
 struct alignas(64) GpuHotDispatch {
@@ -247,6 +252,19 @@ void gpu_moe_router_publish_mailbox(
     cudaStream_t stream,
     const uint32_t* d_base_seq_ptr = nullptr,
     float cold_skip_min_w = 0.0f);
+
+// P0: cross-layer prefetch hint. Predicts the COLD experts a FUTURE layer `layer`
+// is likely to route to, using `logits[M, n_exp]` produced one layer earlier.
+// Writes MB[(layer)].prefetch_eids / n_prefetch_cold, then releases prefetch_seq.
+// Hot experts (d_hot_ptrs_layer[eid] != nullptr) and predicted softmax w < min_w
+// are excluded, so the CPU only prefetches blobs it will actually read.
+void gpu_xlayer_prefetch_hint(
+    const float* logits, const uint8_t* const* d_hot_ptrs_layer,
+    MoeMailboxSlot* d_mb_mapped,
+    int layer, int M, int n_exp, uint32_t seq,
+    cudaStream_t stream,
+    const uint32_t* d_base_seq_ptr = nullptr,
+    int n_pf = 5, float min_w = 0.05f);
 
 // Fused Shared Expert gate+up+silu when both are Q8_0 (single launch, reuses Q8_SLOT_MIXED!)
 void gpu_shexp_gate_up_silu(const void* W_gate, DType g_dt, const void* W_up, DType u_dt,

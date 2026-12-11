@@ -7523,6 +7523,109 @@ void gpu_moe_router_publish_mailbox(
         layer, M, n_exp, top_k, n_embd, seq, d_base_seq_ptr, cold_skip_min_w);
 }
 
+// P0: cross-layer L3 prefetch hint. Reads predicted router logits [M, 256] produced
+// one layer earlier, keeps the per-token Top-16 (softmax w >= min_w), filters hot
+// experts, and publishes up to n_pf unique COLD expert ids into the target layer's
+// mapped mailbox. One block, 256 threads, ~1-2 us; fully CUDA-Graph compatible.
+__global__ void xlayer_prefetch_hint_kernel(
+    const float* __restrict__ logits,
+    const uint8_t* const* __restrict__ hot_ptrs,
+    MoeMailboxSlot* __restrict__ d_mb,
+    int M, int n_exp, int layer, uint32_t seq_arg,
+    const uint32_t* __restrict__ d_base_seq_ptr, int n_pf, float min_w) {
+    const int tid = threadIdx.x;
+    __shared__ float s_log[256];
+    __shared__ float s_maxw[256];   // best predicted (top-16 renormalized) weight per expert id
+    __shared__ float s_red[8];
+    __shared__ float s_sum16;
+    __shared__ int   s_cand[256];
+    const uint32_t seq = d_base_seq_ptr
+        ? (*d_base_seq_ptr + (uint32_t)(layer + 1)) : seq_arg;
+    s_maxw[tid] = 0.0f;
+    __syncthreads();
+
+    for (int m = 0; m < M; ++m) {
+        const float* lg = logits + (size_t)m * n_exp;
+        s_log[tid] = (tid < n_exp) ? lg[tid] : -3.0e38f;
+        s_cand[tid] = 0;
+        if (tid == 0) s_sum16 = 0.0f;
+        __syncthreads();
+
+        // block max (8 warps in parallel)
+        float v = s_log[tid];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
+        if ((tid & 31) == 0) s_red[tid >> 5] = v;
+        __syncthreads();
+        float vmax = s_red[0];
+        #pragma unroll
+        for (int i = 1; i < 8; ++i) vmax = fmaxf(vmax, s_red[i]);
+
+        // block sum of exp
+        float e = (tid < n_exp) ? __expf(s_log[tid] - vmax) : 0.0f;
+        float wsum = e;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) wsum += __shfl_xor_sync(0xFFFFFFFFu, wsum, off);
+        if ((tid & 31) == 0) s_red[tid >> 5] = wsum;
+        __syncthreads();
+        float ssum = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) ssum += s_red[i];
+        const float p = (tid < n_exp) ? (e / ssum) : 0.0f;
+
+        // exact Top-16 membership via O(n) rank (ties: lower id first)
+        int rank = 1 << 20;
+        if (tid < n_exp) {
+            const float mine = s_log[tid];
+            rank = 0;
+            for (int j = 0; j < n_exp; ++j) {
+                const float a = s_log[j];
+                if (a > mine || (a == mine && j < tid)) ++rank;
+            }
+        }
+        if (rank < 16) atomicAdd(&s_sum16, p);
+        __syncthreads();
+        // Match the real router's renormalized top-k weight scale, not raw 1/256 softmax.
+        const float pn = (rank < 16) ? (p / fmaxf(s_sum16, 1e-20f)) : 0.0f;
+        s_cand[tid] = (pn >= min_w) ? 1 : 0;
+        __syncthreads();
+        if (tid < n_exp && s_cand[tid] && hot_ptrs[tid] == nullptr) {
+            atomicMax(reinterpret_cast<int*>(&s_maxw[tid]), __float_as_int(pn));
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        if (n_pf > MAX_PF_COLD) n_pf = MAX_PF_COLD;
+        int n = 0;
+        for (int k = 0; k < n_pf; ++k) {
+            int best = -1;
+            float bw = 0.0f;
+            for (int e = 0; e < n_exp; ++e) {
+                const float v = s_maxw[e];
+                if (v > bw) { bw = v; best = e; }
+            }
+            if (best < 0) break;
+            d_mb->prefetch_eids[n++] = best;
+            s_maxw[best] = 0.0f;
+        }
+        d_mb->n_prefetch_cold = n;
+        __threadfence_system();
+        asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(&d_mb->prefetch_seq), "r"(seq) : "memory");
+    }
+}
+
+void gpu_xlayer_prefetch_hint(
+    const float* logits, const uint8_t* const* d_hot_ptrs_layer,
+    MoeMailboxSlot* d_mb_mapped,
+    int layer, int M, int n_exp, uint32_t seq,
+    cudaStream_t stream, const uint32_t* d_base_seq_ptr, int n_pf, float min_w) {
+    if (M <= 0 || M > MAX_DEC_M || n_exp <= 0 || n_exp > 256) return;
+    xlayer_prefetch_hint_kernel<<<1, 256, 0, stream>>>(
+        logits, d_hot_ptrs_layer, d_mb_mapped, M, n_exp, layer, seq,
+        d_base_seq_ptr, n_pf, min_w);
+}
+
 void gpu_shexp_gate_up_silu(const void* W_gate, DType g_dt, const void* W_up, DType u_dt,
                             const float* X, float* inter_out, float* tmp_up,
                             int M, int n_ff_sh, int n_embd, cudaStream_t stream,

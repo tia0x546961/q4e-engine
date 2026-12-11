@@ -6,3 +6,7 @@
 *.q4snap
 /backup/
 /build_baseline/
+/bench/*.csv
+/bench/layer_*.txt
+/bench/pfN_*.txt
+/bench/gdb*.log

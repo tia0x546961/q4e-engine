@@ -94,6 +94,15 @@ public:
                                         uint16_t* y_out_f16);
     void wait_experts_batch_async();
 
+    // P0: preemptible shared-L3 prefetch of predicted cold-expert blobs.
+    // Workers (threads 1..n-1) stream the blobs into the 16 MiB shared L3 while the
+    // caller spins on the GPU mailbox. finish_l3_prefetch() aborts within ~0.5 us.
+    struct PfBlob { const uint8_t* ptr; size_t bytes; };
+    void start_l3_prefetch(const PfBlob* blobs, int n_blobs);
+    void finish_l3_prefetch();
+    uint64_t pf_bytes_fetched() const { return pf_bytes_fetched_.load(std::memory_order_relaxed); }
+    uint64_t pf_aborts() const { return pf_aborts_.load(std::memory_order_relaxed); }
+
     int num_threads() const { return n_threads_; }
 
 private:
@@ -139,7 +148,17 @@ private:
     uint16_t* cur_y_out_f16_ = nullptr;
     bool async_active_ = false;
 
+    static constexpr int PF_MAX_BLOBS = 5;
+    const uint8_t* pf_ptr_[PF_MAX_BLOBS] = {};
+    size_t         pf_bytes_[PF_MAX_BLOBS] = {};
+    int            pf_n_blobs_ = 0;
+    alignas(64) std::atomic<uint32_t> pf_abort_{0};
+    alignas(64) std::atomic<int>      pf_remaining_{0};
+    alignas(64) std::atomic<uint64_t> pf_bytes_fetched_{0};
+    alignas(64) std::atomic<uint64_t> pf_aborts_{0};
+
     void dispatch_phase(int ph);
+    void exec_prefetch_shard(int tid);
     void worker_main(int tid);
     void exec_gate_up_shard(int tid);
     void exec_down_shard(int tid);

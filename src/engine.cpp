@@ -147,7 +147,7 @@ void Qwen4Engine::unload() {
     cfree(d_g_); cfree(d_beta_); cfree(d_attn_out_); cfree(d_attn_gate_);
     cfree(d_idx_q_); cfree(d_idx_k_); cfree(d_idx_scr_);
     cfree(d_sel_pos_); cfree(d_sel_cnt_);
-    cfree(d_router_logits_); cfree(d_top_ids_); cfree(d_top_w_);
+    cfree(d_router_logits_); cfree(d_xlayer_logits_); cfree(d_top_ids_); cfree(d_top_w_);
     cfree(d_moe_out_); cfree(d_shexp_g_); cfree(d_shexp_u_);
     cfree(d_shexp_out_); cfree(d_shexp_logit_); cfree(d_exp_inter_);
     cfree(d_lora_tmp_); cfree(d_logits_);
@@ -512,6 +512,7 @@ void Qwen4Engine::alloc_states_and_scratch() {
     Q4E_CUDA_CHECK(cudaMalloc(&d_sel_cnt_,   (size_t)M * sizeof(int32_t)));
 
     Q4E_CUDA_CHECK(cudaMalloc(&d_router_logits_, (size_t)M * cfg.n_expert * sizeof(float)));
+    Q4E_CUDA_CHECK(cudaMalloc(&d_xlayer_logits_, (size_t)MAX_DEC_M * cfg.n_expert * sizeof(float)));
     Q4E_CUDA_CHECK(cudaMalloc(&d_top_ids_,       (size_t)M * cfg.n_expert_used * sizeof(int32_t)));
     Q4E_CUDA_CHECK(cudaMalloc(&d_top_w_,         (size_t)M * cfg.n_expert_used * sizeof(float)));
     Q4E_CUDA_CHECK(cudaMalloc(&d_moe_out_,       (size_t)M * cfg.n_embd * sizeof(float)));
@@ -2476,6 +2477,39 @@ void Qwen4Engine::enqueue_trunk_layer(int l, int M, bool use_mailbox, uint32_t m
     const uint32_t* d_base_seq_ptr = graph_mode ? &d_decode_params_->base_seq : nullptr;
     const bool do_ckpt = (save_ckpts && M > 1 && ckpt_slots_ > 0 && ssm_ckpt_pool_ != nullptr);
 
+    // ---- P0: cross-layer L3 prefetch hint, published one layer ahead of the real router ----
+    // src=mixed: layer l's router matrix x layer l-1's Pre-FFN d_mixed_ (best recall, costs one 2 MB GEMV)
+    // src=prev : reuse layer l-1's already-computed router logits (zero extra GPU cost)
+    static const int xlayer_pf_on = [] {
+        const char* e = std::getenv("Q4E_XLAYER_PF");
+        return e ? std::atoi(e) : 0;
+    }();
+    static const int xlayer_pf_src = [] {
+        const char* e = std::getenv("Q4E_XLAYER_PF_SRC");
+        return (e && (e[0] == 'p' || e[0] == 'P')) ? 0 : 1;
+    }();
+    static const int xlayer_pf_n = [] {
+        const char* e = std::getenv("Q4E_XLAYER_PF_N");
+        int n = e ? std::atoi(e) : MAX_PF_COLD;
+        if (n < 0) n = 0;
+        if (n > MAX_PF_COLD) n = MAX_PF_COLD;
+        return n;
+    }();
+    if (xlayer_pf_on > 0 && use_mailbox && l >= 1 && M <= MAX_DEC_M) {
+        const int n_exp = (int)cfg.n_expert;
+        const float* hint_logits = d_router_logits_;  // layer l-1's true router logits
+        if (xlayer_pf_src == 1) {
+            gpu_linear_q8(W.ffn_gate_inp, W.ffn_gate_inp_dt, d_mixed_, -1, d_xlayer_logits_,
+                          M, n_exp, n_embd, stream_comp_);
+            hint_logits = d_xlayer_logits_;
+        }
+        gpu_xlayer_prefetch_hint(hint_logits, d_hot_ptrs_ + (size_t)l * n_exp,
+                                 d_mailbox_ + l, l, M, n_exp,
+                                 graph_mode ? 0u : mb_seq, stream_comp_,
+                                 graph_mode ? d_base_seq_ptr : nullptr,
+                                 xlayer_pf_n, 0.05f);
+    }
+
     static const bool unlikely_probe_xlayer = (std::getenv("Q4E_PROBE_XLAYER") != nullptr);
     const bool probe_xl = (unlikely_probe_xlayer && !graph_mode && l >= 1 && M <= MAX_DEC_M);
     struct XLayerProbeState {
@@ -3301,6 +3335,12 @@ void Qwen4Engine::run_single_chunk(const int32_t* tokens, int M, float* out_logi
         using clk = std::chrono::steady_clock;
         double t_enq = 0, t_ple = 0, t_wait_gpu = 0, t_cpu_moe = 0, t_final_sync = 0;
         int n_cold_layers = 0, tot_cold_exps = 0, tot_hot_exps = 0;
+        static const bool xlayer_pf_on = [] {
+            const char* e = std::getenv("Q4E_XLAYER_PF");
+            return e && std::atoi(e) != 0;
+        }();
+        int t_pf_layers = 0, t_pf_pred = 0, t_pf_hit = 0, t_pf_cold = 0;
+        const uint64_t pf_bytes_start = cpu_moe_.pf_bytes_fetched();
         auto ts0 = clk::now();
 
         cudaGraphExec_t g_l0 = nullptr, g_rest = nullptr;
@@ -3327,10 +3367,40 @@ void Qwen4Engine::run_single_chunk(const int32_t* tokens, int M, float* out_logi
             auto tw0 = clk::now();
             MoeMailboxSlot& mb = h_mailbox_[l];
             std::atomic_ref<uint32_t> gpu_seq_ref(mb.gpu_seq);
+            // P0: preemptible L3 prefetch of predicted cold experts during the GPU idle window
+            bool pf_started = false;
+            bool pf_done    = false;
+            int  pf_pred = 0, pf_hit = 0;
+            int  pf_eids[MAX_PF_COLD];
+            auto try_start_pf = [&]() {
+                if (!xlayer_pf_on || pf_started) return;
+                if ((int32_t)(gpu_seq_ref.load(std::memory_order_acquire) - seq) >= 0) return;
+                std::atomic_ref<uint32_t> pf_seq_ref(mb.prefetch_seq);
+                if ((int32_t)(pf_seq_ref.load(std::memory_order_acquire) - seq) < 0) return;
+                int n = mb.n_prefetch_cold;
+                if (n < 0) n = 0;
+                if (n > MAX_PF_COLD) n = MAX_PF_COLD;
+                CpuMoePool::PfBlob blobs[MAX_PF_COLD];
+                int nb = 0;
+                for (int k = 0; k < n; ++k) {
+                    const int eid = mb.prefetch_eids[k];
+                    if (eid < 0 || eid >= (int)cfg.n_expert) continue;
+                    const size_t gid = (size_t)l * cfg.n_expert + eid;
+                    if (residency_[gid].in_vram || residency_[gid].ram_ptr == nullptr) continue;
+                    blobs[nb].ptr   = residency_[gid].ram_ptr;
+                    blobs[nb].bytes = (size_t)idx_.expert_layers[l].expert_stride;
+                    pf_eids[nb]     = eid;
+                    nb++;
+                }
+                pf_pred    = nb;
+                pf_started = true;
+                if (nb > 0) cpu_moe_.start_l3_prefetch(blobs, nb);
+            };
             uint32_t spins = 0;
             while ((int32_t)(gpu_seq_ref.load(std::memory_order_acquire) - seq) < 0) {
                 _mm_pause();
-                if ((++spins & 0xFFFFu) == 0u) {
+                if ((++spins & 1023u) == 0u) try_start_pf();
+                if ((spins & 0xFFFFu) == 0u) {
                     cudaError_t qerr = cudaStreamQuery(stream_comp_);
                     if (qerr != cudaSuccess && qerr != cudaErrorNotReady) {
                         throw std::runtime_error(std::string("CUDA stream failed during mailbox wait at layer ") +
@@ -3338,10 +3408,29 @@ void Qwen4Engine::run_single_chunk(const int32_t* tokens, int M, float* out_logi
                     }
                 }
             }
+            if (pf_started) { cpu_moe_.finish_l3_prefetch(); pf_done = true; }
             auto tw1 = clk::now();
             double wg_us = std::chrono::duration<double, std::micro>(tw1 - tw0).count();
             if (do_prof) t_wait_gpu += wg_us;
             int old_cold = (int)stat_cpu_hits_, old_hot = (int)stat_gpu_hits_;
+            // Measure prediction accuracy BEFORE process_mailbox_layer: ADAPT_FETCH may
+            // promote exactly the experts we hit and flip residency_.in_vram synchronously.
+            if (do_prof && pf_started && pf_pred > 0) {
+                const int tk = (int)cfg.n_expert_used;
+                for (int m = 0; m < M; ++m) {
+                    for (int k = 0; k < tk; ++k) {
+                        if (mb.top_w[m * tk + k] <= 0.0f) continue;
+                        const int e = mb.top_ids[m * tk + k];
+                        const size_t gid = (size_t)l * cfg.n_expert + e;
+                        if (residency_[gid].in_vram) continue;
+                        t_pf_cold++;
+                        for (int j = 0; j < pf_pred; ++j) {
+                            if (pf_eids[j] == e) { pf_hit++; break; }
+                        }
+                    }
+                }
+                t_pf_layers++; t_pf_pred += pf_pred; t_pf_hit += pf_hit;
+            }
             process_mailbox_layer(l, M, seq);
             auto tw2 = clk::now();
             double cm_us = std::chrono::duration<double, std::micro>(tw2 - tw1).count();
@@ -3419,6 +3508,14 @@ void Qwen4Engine::run_single_chunk(const int32_t* tokens, int M, float* out_logi
                 fprintf(stderr, "[prof-graph M=%d #%d] tot=%.2fms | enq=%.2fms | ple=%.2fms | wait_gpu=%.2fms | cpu_moe=%.2fms (cold=%d hot=%d cl=%d/40) | final_sync=%.2fms\n",
                         M, pcnt, tot_ms, t_enq/1000.0, t_ple/1000.0, t_wait_gpu/1000.0, t_cpu_moe/1000.0,
                         tot_cold_exps, tot_hot_exps, n_cold_layers, t_final_sync/1000.0);
+                if (xlayer_pf_on) {
+                    fprintf(stderr, "[pf M=%d #%d] layers=%d/40 pred=%d hitPred=%.1f%% recall=%.1f%% bytes=%.2fMB aborts=%llu\n",
+                            M, pcnt, t_pf_layers, t_pf_pred,
+                            t_pf_pred ? 100.0 * (double)t_pf_hit / (double)t_pf_pred : 0.0,
+                            t_pf_cold ? 100.0 * (double)t_pf_hit / (double)t_pf_cold : 0.0,
+                            (cpu_moe_.pf_bytes_fetched() - pf_bytes_start) / (1024.0 * 1024.0),
+                            (unsigned long long)cpu_moe_.pf_aborts());
+                }
             }
         }
 

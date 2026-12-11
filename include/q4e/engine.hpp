@@ -467,6 +467,7 @@ private:
     int32_t* d_sel_cnt_= nullptr;
 
     float* d_router_logits_ = nullptr;
+    float* d_xlayer_logits_ = nullptr; // [MAX_DEC_M, n_expert] cross-layer prefetch predictor (P0)
     int32_t* d_top_ids_     = nullptr;
     float* d_top_w_         = nullptr;
     float* d_moe_out_       = nullptr;

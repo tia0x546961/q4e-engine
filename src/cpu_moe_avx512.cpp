@@ -623,6 +623,85 @@ void CpuMoePool::dispatch_phase(int ph) {
     }
 }
 
+// ---- P0: preemptible shared-L3 prefetch (runs on a dedicated worker phase) ----
+void CpuMoePool::start_l3_prefetch(const PfBlob* blobs, int n_blobs) {
+    if (n_threads_ <= 1 || n_blobs <= 0) return;
+    if (n_blobs > PF_MAX_BLOBS) n_blobs = PF_MAX_BLOBS;
+    for (int i = 0; i < n_blobs; ++i) {
+        pf_ptr_[i]   = blobs[i].ptr;
+        pf_bytes_[i] = blobs[i].bytes;
+    }
+    pf_n_blobs_ = n_blobs;
+    pf_abort_.store(0, std::memory_order_relaxed);
+    pf_remaining_.store(n_threads_ - 1, std::memory_order_release);
+    phase_.store(7, std::memory_order_release);
+    epoch_.fetch_add(1, std::memory_order_acq_rel);
+    if (sleeping_.load(std::memory_order_acquire) > 0) {
+        std::lock_guard<std::mutex> lk(park_mu_);
+        park_cv_.notify_all();
+    }
+}
+
+void CpuMoePool::finish_l3_prefetch() {
+    if (n_threads_ <= 1) return;
+    pf_abort_.store(1, std::memory_order_release);
+    while (pf_remaining_.load(std::memory_order_acquire) > 0) _mm_pause();
+}
+
+void CpuMoePool::exec_prefetch_shard(int tid) {
+    static const bool pf_touch = [] {
+        const char* e = std::getenv("Q4E_XLAYER_PF_MODE");
+        return e && (e[0] == 't' || e[0] == 'T');
+    }();
+    const int nw = n_threads_ - 1;
+    const int shard = tid - 1;
+    if (shard < 0 || nw <= 0 || pf_n_blobs_ <= 0) return;
+    size_t total = 0;
+    for (int i = 0; i < pf_n_blobs_; ++i) total += pf_bytes_[i];
+    if (total == 0) return;
+    const size_t begin = (total * (size_t)shard) / (size_t)nw;
+    const size_t end   = (total * (size_t)(shard + 1)) / (size_t)nw;
+    constexpr size_t CHUNK = 16 * 1024;  // abort granularity ~0.3-0.5 us
+    size_t done = 0;
+    for (int i = 0; i < pf_n_blobs_; ++i) {
+        const size_t b0 = done;
+        const size_t b1 = done + pf_bytes_[i];
+        done = b1;
+        size_t s = (begin > b0) ? begin : b0;
+        size_t e = (end < b1) ? end : b1;
+        if (s >= e) continue;
+        const uint8_t* p = pf_ptr_[i];
+        // Convert the global byte range back to blob-relative offsets (b0 is the blob's base).
+        size_t sr = (s - b0) & ~size_t(63);
+        const size_t er = e - b0;
+        __m512i acc = _mm512_setzero_si512();
+        while (sr < er) {
+            const size_t step_end = (sr + CHUNK < er) ? (sr + CHUNK) : er;
+            for (size_t off = sr; off < step_end; off += 64) {
+                if (pf_touch) {
+                    // Real line loads pull the line through private L1/L2 and spill it into the
+                    // shared 16 MiB L3 for the (possibly different) worker that later reads it.
+                    acc = _mm512_xor_si512(acc, _mm512_loadu_si512(reinterpret_cast<const void*>(p + off)));
+                } else {
+                    _mm_prefetch(reinterpret_cast<const char*>(p + off), _MM_HINT_T2);
+                }
+                if ((off & 4095) == 0) {
+                    volatile uint8_t sink = p[off];
+                    (void)sink;
+                }
+            }
+            pf_bytes_fetched_.fetch_add(step_end - sr, std::memory_order_relaxed);
+            sr = step_end;
+            if (pf_abort_.load(std::memory_order_acquire)) {
+                pf_aborts_.fetch_add(1, std::memory_order_relaxed);
+                asm volatile("" :: "v"(acc) : "memory");
+                return;
+            }
+        }
+        asm volatile("" :: "v"(acc) : "memory");
+    }
+}
+
 void CpuMoePool::worker_main(int tid) {
     pin_to_core(pinned_cores_[tid]);
     uint64_t seen = 0;
@@ -653,6 +732,11 @@ void CpuMoePool::worker_main(int tid) {
         seen = cur;
 
         int ph = phase_.load(std::memory_order_acquire);
+        if (ph == 7) {
+            exec_prefetch_shard(tid);
+            pf_remaining_.fetch_sub(1, std::memory_order_acq_rel);
+            continue;  // prefetch uses its own completion counter, not remaining_
+        }
         if (ph == 1) exec_gate_up_shard(tid);
         else if (ph == 2) exec_down_shard(tid);
         else if (ph == 3) exec_batch_shard(tid);
