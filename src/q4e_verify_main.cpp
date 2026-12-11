@@ -1,0 +1,267 @@
+#include "q4e/engine.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <string>
+#include <vector>
+
+static std::vector<std::string> build_calibration_corpus() {
+    return {
+        // 1. C++23 / CUDA systems coding
+        "<|im_start|>system\nYou are an expert systems programmer.<|im_end|>\n"
+        "<|im_start|>user\nWrite a lock-free SPSC ring buffer in C++23 with std::atomic_ref and cache-line padding, plus a CUDA kernel that sums a float array using warp shuffles.<|im_end|>\n"
+        "<|im_start|>assistant\n<think>\nLet's design a clean single-producer single-consumer ring buffer with power-of-two capacity and acquire-release memory ordering.\n</think>\n\n"
+        "```cpp\n#include <atomic>\n#include <cstddef>\n#include <new>\n#include <vector>\n\n"
+        "template <typename T, size_t Capacity>\nrequires ((Capacity & (Capacity - 1)) == 0)\n"
+        "class SpscRingBuffer {\n"
+        "    alignas(64) std::atomic<size_t> head_{0};\n"
+        "    alignas(64) std::atomic<size_t> tail_{0};\n"
+        "    T buf_[Capacity];\n"
+        "public:\n"
+        "    bool try_push(const T& item) {\n"
+        "        size_t h = head_.load(std::memory_order_relaxed);\n"
+        "        size_t next = (h + 1) & (Capacity - 1);\n"
+        "        if (next == tail_.load(std::memory_order_acquire)) return false;\n"
+        "        buf_[h] = item;\n"
+        "        head_.store(next, std::memory_order_release);\n"
+        "        return true;\n"
+        "    }\n"
+        "    bool try_pop(T& out) {\n"
+        "        size_t t = tail_.load(std::memory_order_relaxed);\n"
+        "        if (t == head_.load(std::memory_order_acquire)) return false;\n"
+        "        out = buf_[t];\n"
+        "        tail_.store((t + 1) & (Capacity - 1), std::memory_order_release);\n"
+        "        return true;\n"
+        "    }\n};\n```\n<|im_end|>\n",
+
+        // 2. Python / TypeScript agentic tool calling & debugging
+        "<|im_start|>system\nYou have access to tools: bash, read_file, edit_file, grep.<|im_end|>\n"
+        "<|im_start|>user\nInspect src/server.ts, fix the SSE streaming bug where chunks are buffered instead of flushed, and write a pytest integration test.<|im_end|>\n"
+        "<|im_start|>assistant\n<think>\nI should first read src/server.ts to inspect the response headers and write calls.\n</think>\n"
+        "<tool_call>\n<function=read_file>\n<parameter=path>src/server.ts</parameter>\n<parameter=start_line>1</parameter>\n<parameter=end_line>120</parameter>\n</function>\n</tool_call><|im_end|>\n"
+        "<|im_start|>user\n<tool_response>\nexport async function handleChat(req: Request, res: Response) {\n  res.setHeader('Content-Type', 'text/event-stream');\n  for await (const delta of streamModel(req.body)) {\n    res.write(`data: ${JSON.stringify(delta)}\\n\\n`);\n  }\n  res.end();\n}\n</tool_response><|im_end|>\n"
+        "<|im_start|>assistant\n<think>\nMissing Cache-Control: no-cache, Connection: keep-alive, X-Accel-Buffering: no, and res.flushHeaders().\n</think>\n"
+        "<tool_call>\n<function=edit_file>\n<parameter=path>src/server.ts</parameter>\n<parameter=target>res.setHeader('Content-Type', 'text/event-stream');</parameter>\n<parameter=replacement>res.setHeader('Content-Type', 'text/event-stream');\n  res.setHeader('Cache-Control', 'no-cache');\n  res.setHeader('Connection', 'keep-alive');\n  res.flushHeaders();</parameter>\n</function>\n</tool_call><|im_end|>\n",
+
+        // 3. Chinese technical architecture + reasoning
+        "<|im_start|>user\n请详细解释 MoE 混合专家模型在 8GB 显存显卡与 32GB 内存异构推理时的瓶颈：为什么 Decode 阶段是显存与 DDR5 带宽受限，而 Prefill 阶段可以通过按专家分组分桶和双缓冲异步 DMA 跑满 GPU 算力？<|im_end|>\n"
+        "<|im_start|>assistant\n<think>\n需要从计算访存比（Arithmetic Intensity）、PCIe Gen4 x8 带宽、DDR5 内存带宽与 GDDR7 带宽四个维度展开分析。\n</think>\n\n"
+        "在 8GB 显存（RTX 5060 GDDR7, ~354 GB/s）与 32GB DDR5 内存（~55 GB/s）的异构推理中，Decode 与 Prefill 的物理瓶颈完全不同：\n"
+        "1. **Decode 阶段（M=1）**：每个 token 仅做向量-矩阵乘法（GEMV），算术强度约为 1 FLOP/Byte，属于纯访存带宽受限。此时如果把冷专家通过 PCIe（仅 14.4 GB/s）搬到 GPU，反而比直接在 CPU AVX-512 本地读 DDR5（~50 GB/s）慢 3 倍以上。因此最优策略是 **GPU 算 Dense + 共享专家 + 显存热专家** 与 **CPU 7 核 AVX-512 VNNI 算内存冷专家** 严格零拷贝并行。\n"
+        "2. **Prefill 阶段（M=64~512）**：多个 token 同时命中同一个冷专家时，将该专家权重通过 PCIe DMA 搬运一次（1.7 MB），即可在 GPU 上一次性完成所有命中 token 的矩阵乘，有效带宽被命中次数放大 10~30 倍，彻底掩盖 PCIe 延迟。<|im_end|>\n",
+
+        // 4. Python algorithms + JSON + Shell scripting
+        "<|im_start|>user\nImplement a B-tree index in Python with type hints and explain git rebase vs merge for a monorepo CI pipeline.<|im_end|>\n"
+        "<|im_start|>assistant\n<think>\nLet's write a clean, concise implementation and practical CI guidance.\n</think>\n\n"
+        "```python\nfrom __future__ import annotations\nfrom dataclasses import dataclass, field\nfrom typing import Generic, TypeVar\n\nK = TypeVar('K')\nV = TypeVar('V')\n\n@dataclass\nclass BTreeNode(Generic[K, V]):\n    leaf: bool = True\n    keys: list[K] = field(default_factory=list)\n    values: list[V] = field(default_factory=list)\n    children: list[BTreeNode[K, V]] = field(default_factory=list)\n\ndef binary_search(arr: list[int], target: int) -> int:\n    lo, hi = 0, len(arr) - 1\n    while lo <= hi:\n        mid = (lo + hi) // 2\n        if arr[mid] == target:\n            return mid\n        elif arr[mid] < target:\n            lo = mid + 1\n        else:\n            hi = mid - 1\n    return -1\n```\n"
+        "For monorepo CI: use `git rebase --onto main` on short-lived feature branches to keep bisect history linear, and squash-merge PRs after green checks.<|im_end|>\n",
+
+        // 5. Rust + Linux kernel / networking + SQL
+        "<|im_start|>user\nWrite an async Rust TCP echo server using tokio, a PostgreSQL recursive CTE query for org hierarchy, and a bash one-liner to inspect NUMA memory bandwidth.<|im_end|>\n"
+        "<|im_start|>assistant\n<think>\nProvide idiomatic tokio::net::TcpListener loop, WITH RECURSIVE SQL, and numactl/perf commands.\n</think>\n\n"
+        "```rust\nuse tokio::io::{AsyncReadExt, AsyncWriteExt};\nuse tokio::net::TcpListener;\n\n#[tokio::main]\nasync fn main() -> std::io::Result<()> {\n    let listener = TcpListener::bind(\"127.0.0.1:8080\").await?;\n    loop {\n        let (mut socket, _) = listener.accept().await?;\n        tokio::spawn(async move {\n            let mut buf = [0u8; 4096];\n            while let Ok(n) = socket.read(&mut buf).await {\n                if n == 0 { break; }\n                if socket.write_all(&buf[..n]).await.is_err() { break; }\n            }\n        });\n    }\n}\n```\n"
+        "```sql\nWITH RECURSIVE org AS (\n  SELECT id, manager_id, name, 0 AS depth FROM employees WHERE manager_id IS NULL\n  UNION ALL\n  SELECT e.id, e.manager_id, e.name, o.depth + 1 FROM employees e JOIN org o ON e.manager_id = o.id\n)\nSELECT * FROM org ORDER BY depth, id;\n```\n<|im_end|>\n"
+    };
+}
+
+int main(int argc, char** argv) {
+    q4e::EngineOptions opts;
+    opts.pack_dir = "/mnt/data/ai-models/engine/packs/qwen4-35b-a3b-ud-iq4_xs";
+    opts.profile_path = ""; // auto-load <pack_dir>/expert_heat.q4e if present!
+    opts.max_ctx = 8192;
+    opts.vram_kv_cap = 8192;
+    opts.kv_quant = 1;
+    opts.hot_vram_mb = 5200;
+    opts.enable_mtp = false;
+    opts.mtp_draft_k = 2;
+
+    std::string prompt = "<|im_start|>user\nWhat is the capital of France? Answer in one word.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    int max_tokens = 32;
+    float temperature = 0.0f;
+    std::string dump_logits_path;
+    std::string calibrate_out;
+    bool debug = false;
+    bool step_by_step = false;
+    bool warmup = false;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--pack" && i + 1 < argc) opts.pack_dir = argv[++i];
+        else if (a == "--profile" && i + 1 < argc) opts.profile_path = argv[++i];
+        else if (a == "--prompt" && i + 1 < argc) prompt = argv[++i];
+        else if (a == "--prompt-file" && i + 1 < argc) {
+            std::ifstream pf(argv[++i]);
+            prompt.assign((std::istreambuf_iterator<char>(pf)), std::istreambuf_iterator<char>());
+        }
+        else if (a == "--ctx" && i + 1 < argc) opts.max_ctx = std::atoi(argv[++i]);
+        else if (a == "--vram-kv" && i + 1 < argc) opts.vram_kv_cap = std::atoi(argv[++i]);
+        else if (a == "--max-tokens" && i + 1 < argc) max_tokens = std::atoi(argv[++i]);
+        else if (a == "--temp" && i + 1 < argc) temperature = std::strtof(argv[++i], nullptr);
+        else if (a == "--hot-mb" && i + 1 < argc) opts.hot_vram_mb = std::atoi(argv[++i]);
+        else if (a == "--kv-q8") opts.kv_quant = 1;
+        else if (a == "--kv-q4") opts.kv_quant = 2;
+        else if (a == "--kv-f16") opts.kv_quant = 0;
+        else if (a == "--mtp") opts.enable_mtp = true;
+        else if (a == "--no-mtp") { opts.enable_mtp = false; opts.mtp_draft_k = 0; }
+        else if (a == "--mtp-k" && i + 1 < argc) { opts.enable_mtp = true; opts.mtp_draft_k = std::atoi(argv[++i]); }
+        else if (a == "--mtp-min-p" && i + 1 < argc) opts.mtp_min_p = std::strtof(argv[++i], nullptr);
+        else if (a == "--dflash" && i + 1 < argc) { opts.dflash_dir = argv[++i]; opts.enable_mtp = false; }
+        else if (a == "--dflash-block" && i + 1 < argc) opts.dflash_block = std::atoi(argv[++i]);
+        else if (a == "--dflash-min-p" && i + 1 < argc) opts.dflash_min_p = std::strtof(argv[++i], nullptr);
+        else if (a == "--dflash-adaptive") opts.dflash_adaptive = true;
+        else if (a == "--no-dflash-adaptive") opts.dflash_adaptive = false;
+        else if (a == "--dflash-shortlist" && i + 1 < argc) opts.dflash_shortlist = std::atoi(argv[++i]);
+        else if (a == "--cold-skip-w" && i + 1 < argc) opts.cold_skip_min_w = std::strtof(argv[++i], nullptr);
+        else if (a == "--lookup-max-t" && i + 1 < argc) opts.lookup_max_t = std::atoi(argv[++i]);
+        else if (a == "--lora" && i + 1 < argc) opts.lora_gguf_path = argv[++i];
+        else if (a == "--lora-scale" && i + 1 < argc) opts.lora_scale = std::strtof(argv[++i], nullptr);
+        else if (a == "--cvec" && i + 1 < argc) opts.cvec_gguf_path = argv[++i];
+        else if (a == "--cvec-scale" && i + 1 < argc) opts.cvec_scale = std::strtof(argv[++i], nullptr);
+        else if (a == "--dynamic-hot") opts.enable_dynamic_hot = true;
+        else if (a == "--no-dynamic-hot") opts.enable_dynamic_hot = false;
+        else if (a == "--threads" && i + 1 < argc) opts.cpu_threads = std::atoi(argv[++i]);
+        else if (a == "--dump-logits" && i + 1 < argc) dump_logits_path = argv[++i];
+        else if (a == "--calibrate" && i + 1 < argc) calibrate_out = argv[++i];
+        else if (a == "--debug") debug = true;
+        else if (a == "--step-by-step") step_by_step = true;
+        else if (a == "--warmup") warmup = true;
+        else if (a == "--force-gpu-moe") opts.force_gpu_moe = true;
+        else if (a == "--no-mailbox") opts.use_mapped_sync = false;
+    }
+
+    try {
+        q4e::Qwen4Engine eng;
+        eng.load(opts);
+        eng.set_debug_layer_norms(debug);
+
+        if (!calibrate_out.empty()) {
+            auto corpus = build_calibration_corpus();
+            eng.reset_expert_hits();
+            int total_toks = 0;
+            for (size_t ci = 0; ci < corpus.size(); ++ci) {
+                eng.reset_state();
+                auto ids = eng.tokenizer().encode(corpus[ci], true);
+                printf("[calibrate] Sample %zu/%zu: %zu tokens...\n", ci + 1, corpus.size(), ids.size());
+                eng.forward_tokens(ids.data(), (int)ids.size(), nullptr);
+                total_toks += (int)ids.size();
+            }
+            // Also generate 128 decode tokens across two coding/Chinese prompts to capture real decode routing!
+            q4e::SamplingParams sp;
+            sp.temperature = 0.0f;
+            sp.max_tokens = 128;
+            for (const char* p : {
+                "<|im_start|>user\nWrite a Python async HTTP client with exponential backoff retry and type hints.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+                "<|im_start|>user\n请用中文简述 B+树 与 LSM-Tree 在 SSD 上的写放大差异。<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+            }) {
+                eng.reset_state();
+                auto ids = eng.tokenizer().encode(p, true);
+                auto gen = eng.generate(ids, sp);
+                total_toks += (int)(ids.size() + gen.size());
+            }
+            printf("[calibrate] Total tokens profiled: %d\n", total_toks);
+            eng.save_expert_heat_profile(calibrate_out);
+            return 0;
+        }
+
+        auto ids = eng.tokenizer().encode(prompt, true);
+        printf("[prompt] %zu tokens:", ids.size());
+        for (size_t i = 0; i < std::min<size_t>(ids.size(), 20); ++i) printf(" %d", ids[i]);
+        printf("\n");
+
+        if (!dump_logits_path.empty()) {
+            std::vector<float> logits(eng.config().n_vocab);
+            if (step_by_step) {
+                for (size_t i = 0; i < ids.size(); ++i) {
+                    eng.decode_one(ids[i], (i + 1 == ids.size()) ? logits.data() : nullptr);
+                }
+            } else {
+                eng.forward_tokens(ids.data(), (int)ids.size(), logits.data());
+            }
+            std::ofstream os(dump_logits_path, std::ios::binary);
+            os.write(reinterpret_cast<const char*>(logits.data()), logits.size() * sizeof(float));
+
+            std::vector<std::pair<float, int32_t>> top;
+            top.reserve(logits.size());
+            for (int i = 0; i < (int)logits.size(); ++i) top.emplace_back(logits[i], i);
+            std::partial_sort(top.begin(), top.begin() + 10, top.end(),
+                              [](const auto& a, const auto& b) { return a.first > b.first; });
+            printf("[logits] Top-10 next tokens:\n");
+            for (int i = 0; i < 10; ++i) {
+                printf("  #%d id=%6d logit=%8.4f text='%s'\n",
+                       i + 1, top[i].second, top[i].first,
+                       eng.tokenizer().decode_token(top[i].second).c_str());
+            }
+            eng.reset_state();
+        }
+
+        if (warmup) {
+            q4e::SamplingParams wsp;
+            wsp.temperature = temperature;
+            wsp.max_tokens  = 64;
+            (void)eng.generate(ids, wsp);
+            eng.reset_state();
+        }
+
+        q4e::SamplingParams sp;
+        sp.temperature = temperature;
+        sp.max_tokens = max_tokens;
+        q4e::StepTiming st{};
+
+        printf("[output] ");
+        fflush(stdout);
+        auto out = eng.generate(ids, sp, &st, [&](int32_t tid) {
+            printf("%s", eng.tokenizer().decode_token(tid).c_str());
+            fflush(stdout);
+            return true;
+        });
+        printf("\n");
+
+        uint64_t total_routed = st.gpu_expert_hits + st.cpu_expert_hits + st.cold_skipped;
+        double hit_pct = (total_routed > 0)
+            ? 100.0 * (double)st.gpu_expert_hits / (double)total_routed : 0.0;
+        printf("[stats] prefill=%d tok in %.1f ms (%.1f tok/s) | decode=%d tok in %.1f ms (%.2f tok/s) | VRAM expert hit=%.1f%%",
+               st.prefill_tokens, st.prefill_ms,
+               st.prefill_ms > 0 ? st.prefill_tokens / (st.prefill_ms * 1e-3) : 0.0,
+               st.decode_tokens, st.decode_ms,
+               st.decode_ms > 0 ? st.decode_tokens / (st.decode_ms * 1e-3) : 0.0,
+               hit_pct);
+        if (opts.cold_skip_min_w > 0.0f || st.cold_skipped > 0) {
+            uint64_t total_cold = st.cpu_expert_hits + st.cold_skipped;
+            printf(" | Cold skip=%llu/%llu (%.1f%%)",
+                   (unsigned long long)st.cold_skipped, (unsigned long long)total_cold,
+                   total_cold > 0 ? (100.0 * (double)st.cold_skipped / (double)total_cold) : 0.0);
+        }
+        if (st.mtp_drafts > 0) {
+            printf(" | %s accept=%llu/%llu (%.1f%%)",
+                   eng.has_dflash2() ? "DFlash2" : "MTP",
+                   (unsigned long long)st.mtp_accepted, (unsigned long long)st.mtp_drafts,
+                   100.0 * (double)st.mtp_accepted / (double)st.mtp_drafts);
+        }
+        if (eng.has_dflash2() && opts.dflash_adaptive) {
+            uint64_t tot_b = 0;
+            for (int b = 2; b <= 8; ++b) tot_b += st.b_hist[b];
+            if (tot_b > 0) {
+                printf(" | Adaptive B=");
+                bool first = true;
+                for (int b = 2; b <= 8; ++b) {
+                    if (st.b_hist[b] > 0) {
+                        printf("%sB%d:%llu", first ? "" : ",", b, (unsigned long long)st.b_hist[b]);
+                        first = false;
+                    }
+                }
+            }
+        }
+        if (st.lookup_drafts > 0) {
+            printf(" | Lookup accept=%llu/%llu (%.1f%%)",
+                   (unsigned long long)st.lookup_accepted, (unsigned long long)st.lookup_drafts,
+                   100.0 * (double)st.lookup_accepted / (double)st.lookup_drafts);
+        }
+        printf("\n");
+    } catch (const std::exception& e) {
+        fprintf(stderr, "FATAL: %s\n", e.what());
+        return 1;
+    }
+    return 0;
+}

@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+ENGINE_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+# Load CUDA 13.2 runtime libs
+# shellcheck disable=SC1091
+source "${ENGINE_DIR}/scripts/env.sh"
+
+# Available packs (override via Q4E_PACK=...):
+#   - packs/qwen4-35b-a3b-ud-iq4_xs    (DEFAULT: lossless target KL, 2503-2594 hot experts, ~96-117 tok/s)
+#   - packs/qwen4-35b-a3b-nvfp4-head   (opt-in: NVFP4 output.weight only, +71 hot experts, ~96 tok/s, meanKL=0.043)
+#   - packs/qwen4-35b-a3b-nvfp4-dense  (opt-in speed pack: NVFP4 40-layer dense, +322 hot experts, ~100-106 tok/s CODE/STEM)
+PACK_DIR="${Q4E_PACK:-${ENGINE_DIR}/packs/qwen4-35b-a3b-ud-iq4_xs}"
+HOST="${Q4E_HOST:-127.0.0.1}"
+PORT="${Q4E_PORT:-8080}"
+CTX="${Q4E_CTX:-262144}"
+VRAM_KV="${Q4E_VRAM_KV:-32768}"
+KV_FLAG="${Q4E_KV_FLAG:---kv-q4}"
+HOT_MB="${Q4E_HOT_MB:-5200}"
+THREADS="${Q4E_THREADS:-8}"
+MTP_K="${Q4E_MTP_K:-2}"
+MTP_MIN_P="${Q4E_MTP_MIN_P:-0.55}"
+DFLASH_DIR="${Q4E_DFLASH-/mnt/data/ai-models/qwen4-35b-a3b/dflash2-incoai}"
+DFLASH_BLOCK="${Q4E_DFLASH_BLOCK:-4}"
+DFLASH_MIN_P="${Q4E_DFLASH_MIN_P:-0.45}"
+DFLASH_SHORTLIST="${Q4E_DFLASH_SHORTLIST:-40960}"
+COLD_SKIP_W="${Q4E_COLD_SKIP_W:-0.08}"
+LOOKUP_MAX_T="${Q4E_LOOKUP_MAX_T:-9}"
+CACHE_MB="${Q4E_CACHE_MB:-1024}"
+CACHE_DIR="${Q4E_CACHE_DIR:-${ENGINE_DIR}/cache}"
+LORA_PATH="${Q4E_LORA-/mnt/data/ai-models/qwen4-35b-a3b/lora/Qwen4-35B-A3B-Cyber-LoRA.gguf}"
+LORA_SCALE="${Q4E_LORA_SCALE:-1.0}"
+
+EXTRA_ARGS=()
+if [[ -n "${DFLASH_DIR}" && -d "${DFLASH_DIR}" ]]; then
+    EXTRA_ARGS+=(--dflash "${DFLASH_DIR}" --dflash-block "${DFLASH_BLOCK}" --dflash-min-p "${DFLASH_MIN_P}" --dflash-shortlist "${DFLASH_SHORTLIST}")
+else
+    EXTRA_ARGS+=(--mtp-k "${MTP_K}" --mtp-min-p "${MTP_MIN_P}")
+fi
+if [[ -n "${LORA_PATH}" && -f "${LORA_PATH}" ]]; then
+    EXTRA_ARGS+=(--lora "${LORA_PATH}" --lora-scale "${LORA_SCALE}")
+fi
+
+exec "${ENGINE_DIR}/build/q4e-server" \
+    --pack "${PACK_DIR}" \
+    --host "${HOST}" \
+    --port "${PORT}" \
+    --ctx "${CTX}" \
+    --vram-kv "${VRAM_KV}" \
+    "${KV_FLAG}" \
+    --hot-mb "${HOT_MB}" \
+    --threads "${THREADS}" \
+    --lookup-max-t "${LOOKUP_MAX_T}" \
+    --cold-skip-w "${COLD_SKIP_W}" \
+    --dflash-adaptive \
+    --dynamic-hot \
+    --cache-mb "${CACHE_MB}" \
+    --cache-dir "${CACHE_DIR}" \
+    "${EXTRA_ARGS[@]}" \
+    "$@"

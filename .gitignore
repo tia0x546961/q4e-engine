@@ -1,0 +1,8 @@
+/build/
+/packs/
+/cache/
+/.toolchain/
+*.log
+*.q4snap
+/backup/
+/build_baseline/
