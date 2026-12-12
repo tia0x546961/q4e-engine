@@ -182,6 +182,8 @@ void quantize_row_q8_32(const float* x, BlockQ8_32* y, int k) {
                 y[i].d[sb] = 0.0f;
                 y[i].bsum_d[sb] = 0.0f;
                 y[i].bsum128[sb] = 0;
+                y[i].bsum16_x4[sb * 2 + 0] = 0;
+                y[i].bsum16_x4[sb * 2 + 1] = 0;
                 y[i].bsum32[sb] = 0;
                 std::memset(y[i].qs + sb * 32, 0, 32);
                 continue;
@@ -192,7 +194,11 @@ void quantize_row_q8_32(const float* x, BlockQ8_32* y, int k) {
             __m512 vid = _mm512_set1_ps(id);
             __m512i q0 = _mm512_cvtps_epi32(_mm512_mul_ps(v0, vid));
             __m512i q1 = _mm512_cvtps_epi32(_mm512_mul_ps(v1, vid));
-            int32_t s = _mm512_reduce_add_epi32(_mm512_add_epi32(q0, q1));
+            int32_t s0 = _mm512_reduce_add_epi32(q0);
+            int32_t s1 = _mm512_reduce_add_epi32(q1);
+            int32_t s  = s0 + s1;
+            y[i].bsum16_x4[sb * 2 + 0] = s0 << 2;
+            y[i].bsum16_x4[sb * 2 + 1] = s1 << 2;
             y[i].bsum32[sb]  = (int16_t)s;
             y[i].bsum128[sb] = s << 7;
             y[i].bsum_d[sb]  = (float)s * d;
@@ -521,8 +527,159 @@ float vec_dot_q5_k_soa_avx512(const uint8_t* qs, const MetaQ5_K* meta, const Blo
     return sumf;
 }
 
+// ============================================================================
+// P1: Pre-Unpacked Planar Q3_K SOA + 1-Cycle AVX-512 __mmask64 VNNI Kernels!
+// ============================================================================
+float vec_dot_q3_k_soa_avx512(const uint8_t* qs, const MetaQ3_K* meta, const BlockQ8_32* x, int k) {
+    const int nb = k / 256;
+    const __m512i mask03 = _mm512_set1_epi8(0x03);
+    const __m512i v_four = _mm512_set1_epi8(0x04);
+    const __m128i idx_d  = _mm_setr_epi32(0, 0, 1, 1);
+    const __m128i idx_d2 = _mm_setr_epi32(2, 2, 3, 3);
+    __m128 vsum = _mm_setzero_ps();
+
+    for (int i = 0; i < nb; ++i) {
+        if (i + 1 < nb) {
+            _mm_prefetch((const char*)(qs + (i + 1) * 96), _MM_HINT_T0);
+            _mm_prefetch((const char*)(qs + (i + 1) * 96 + 64), _MM_HINT_T0);
+        }
+        const uint8_t* q_ptr = qs + i * 96;
+        uint64_t km[4];
+        std::memcpy(km, q_ptr + 64, 32);
+        __m512i raw64 = _mm512_loadu_si512((const __m512i*)q_ptr);
+
+        __m512i q0 = _mm512_and_si512(raw64, mask03);
+        __m512i q1 = _mm512_and_si512(_mm512_srli_epi16(raw64, 2), mask03);
+        __m512i q2 = _mm512_and_si512(_mm512_srli_epi16(raw64, 4), mask03);
+        __m512i q3 = _mm512_and_si512(_mm512_srli_epi16(raw64, 6), mask03);
+
+        __m512i w0 = _mm512_mask_add_epi8(q0, (__mmask64)km[0], q0, v_four);
+        __m512i w1 = _mm512_mask_add_epi8(q1, (__mmask64)km[1], q1, v_four);
+        __m512i w2 = _mm512_mask_add_epi8(q2, (__mmask64)km[2], q2, v_four);
+        __m512i w3 = _mm512_mask_add_epi8(q3, (__mmask64)km[3], q3, v_four);
+
+        __m512i p0 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w0, _mm512_load_si512((const __m512i*)(x[i].qs +   0)));
+        __m512i p1 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w1, _mm512_load_si512((const __m512i*)(x[i].qs +  64)));
+        __m512i p2 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w2, _mm512_load_si512((const __m512i*)(x[i].qs + 128)));
+        __m512i p3 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w3, _mm512_load_si512((const __m512i*)(x[i].qs + 192)));
+
+        __m128i c0 = _mm_sub_epi32(hsum_4x_lane32(p0), _mm_loadu_si128((const __m128i*)(x[i].bsum16_x4 +  0)));
+        __m128i c1 = _mm_sub_epi32(hsum_4x_lane32(p1), _mm_loadu_si128((const __m128i*)(x[i].bsum16_x4 +  4)));
+        __m128i c2 = _mm_sub_epi32(hsum_4x_lane32(p2), _mm_loadu_si128((const __m128i*)(x[i].bsum16_x4 +  8)));
+        __m128i c3 = _mm_sub_epi32(hsum_4x_lane32(p3), _mm_loadu_si128((const __m128i*)(x[i].bsum16_x4 + 12)));
+
+        __m128i sc_all = _mm_loadu_si128((const __m128i*)meta[i].scales);
+        __m128i sc0 = _mm_cvtepi8_epi32(sc_all);
+        __m128i sc1 = _mm_cvtepi8_epi32(_mm_srli_si128(sc_all, 4));
+        __m128i sc2 = _mm_cvtepi8_epi32(_mm_srli_si128(sc_all, 8));
+        __m128i sc3 = _mm_cvtepi8_epi32(_mm_srli_si128(sc_all, 12));
+
+        __m128 vd_blk = _mm_set1_ps(meta[i].d);
+        __m128 xd_lo  = _mm_loadu_ps(x[i].d + 0);
+        __m128 xd_hi  = _mm_loadu_ps(x[i].d + 4);
+
+        __m128 vd0 = _mm_mul_ps(vd_blk, _mm_permutevar_ps(xd_lo, idx_d));
+        __m128 vd1 = _mm_mul_ps(vd_blk, _mm_permutevar_ps(xd_lo, idx_d2));
+        __m128 vd2 = _mm_mul_ps(vd_blk, _mm_permutevar_ps(xd_hi, idx_d));
+        __m128 vd3 = _mm_mul_ps(vd_blk, _mm_permutevar_ps(xd_hi, idx_d2));
+
+        vsum = _mm_fmadd_ps(_mm_cvtepi32_ps(_mm_mullo_epi32(c0, sc0)), vd0, vsum);
+        vsum = _mm_fmadd_ps(_mm_cvtepi32_ps(_mm_mullo_epi32(c1, sc1)), vd1, vsum);
+        vsum = _mm_fmadd_ps(_mm_cvtepi32_ps(_mm_mullo_epi32(c2, sc2)), vd2, vsum);
+        vsum = _mm_fmadd_ps(_mm_cvtepi32_ps(_mm_mullo_epi32(c3, sc3)), vd3, vsum);
+    }
+    return hsum_m128_ps(vsum);
+}
+
+void vec_dot_q3_k_pair_avx512(const uint8_t* qs0, const MetaQ3_K* meta0,
+                              const uint8_t* qs1, const MetaQ3_K* meta1,
+                              const BlockQ8_32* x, int k, float& out0, float& out1) {
+    const int nb = k / 256;
+    const __m512i mask03 = _mm512_set1_epi8(0x03);
+    const __m512i v_four = _mm512_set1_epi8(0x04);
+    const __m128i idx_d  = _mm_setr_epi32(0, 0, 1, 1);
+    const __m128i idx_d2 = _mm_setr_epi32(2, 2, 3, 3);
+    __m128 vsum0 = _mm_setzero_ps();
+    __m128 vsum1 = _mm_setzero_ps();
+
+    for (int i = 0; i < nb; ++i) {
+        if (i + 1 < nb) {
+            _mm_prefetch((const char*)(qs0 + (i + 1) * 96), _MM_HINT_T0);
+            _mm_prefetch((const char*)(qs1 + (i + 1) * 96), _MM_HINT_T0);
+        }
+        __m512i x0 = _mm512_load_si512((const __m512i*)(x[i].qs +   0));
+        __m512i x1 = _mm512_load_si512((const __m512i*)(x[i].qs +  64));
+        __m512i x2 = _mm512_load_si512((const __m512i*)(x[i].qs + 128));
+        __m512i x3 = _mm512_load_si512((const __m512i*)(x[i].qs + 192));
+
+        __m128i bs0 = _mm_loadu_si128((const __m128i*)(x[i].bsum16_x4 +  0));
+        __m128i bs1 = _mm_loadu_si128((const __m128i*)(x[i].bsum16_x4 +  4));
+        __m128i bs2 = _mm_loadu_si128((const __m128i*)(x[i].bsum16_x4 +  8));
+        __m128i bs3 = _mm_loadu_si128((const __m128i*)(x[i].bsum16_x4 + 12));
+
+        __m128 xd_lo = _mm_loadu_ps(x[i].d + 0);
+        __m128 xd_hi = _mm_loadu_ps(x[i].d + 4);
+        __m128 xd0   = _mm_permutevar_ps(xd_lo, idx_d);
+        __m128 xd1   = _mm_permutevar_ps(xd_lo, idx_d2);
+        __m128 xd2   = _mm_permutevar_ps(xd_hi, idx_d);
+        __m128 xd3   = _mm_permutevar_ps(xd_hi, idx_d2);
+
+        // Row 0
+        {
+            const uint8_t* q_ptr = qs0 + i * 96;
+            uint64_t km[4];
+            std::memcpy(km, q_ptr + 64, 32);
+            __m512i raw64 = _mm512_loadu_si512((const __m512i*)q_ptr);
+            __m512i q0 = _mm512_and_si512(raw64, mask03);
+            __m512i q1 = _mm512_and_si512(_mm512_srli_epi16(raw64, 2), mask03);
+            __m512i q2 = _mm512_and_si512(_mm512_srli_epi16(raw64, 4), mask03);
+            __m512i q3 = _mm512_and_si512(_mm512_srli_epi16(raw64, 6), mask03);
+
+            __m512i p0 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), _mm512_mask_add_epi8(q0, (__mmask64)km[0], q0, v_four), x0);
+            __m512i p1 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), _mm512_mask_add_epi8(q1, (__mmask64)km[1], q1, v_four), x1);
+            __m512i p2 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), _mm512_mask_add_epi8(q2, (__mmask64)km[2], q2, v_four), x2);
+            __m512i p3 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), _mm512_mask_add_epi8(q3, (__mmask64)km[3], q3, v_four), x3);
+
+            __m128i sc_all = _mm_loadu_si128((const __m128i*)meta0[i].scales);
+            __m128 vd = _mm_set1_ps(meta0[i].d);
+            vsum0 = _mm_fmadd_ps(_mm_cvtepi32_ps(_mm_mullo_epi32(_mm_sub_epi32(hsum_4x_lane32(p0), bs0), _mm_cvtepi8_epi32(sc_all))),                     _mm_mul_ps(vd, xd0), vsum0);
+            vsum0 = _mm_fmadd_ps(_mm_cvtepi32_ps(_mm_mullo_epi32(_mm_sub_epi32(hsum_4x_lane32(p1), bs1), _mm_cvtepi8_epi32(_mm_srli_si128(sc_all, 4)))),  _mm_mul_ps(vd, xd1), vsum0);
+            vsum0 = _mm_fmadd_ps(_mm_cvtepi32_ps(_mm_mullo_epi32(_mm_sub_epi32(hsum_4x_lane32(p2), bs2), _mm_cvtepi8_epi32(_mm_srli_si128(sc_all, 8)))),  _mm_mul_ps(vd, xd2), vsum0);
+            vsum0 = _mm_fmadd_ps(_mm_cvtepi32_ps(_mm_mullo_epi32(_mm_sub_epi32(hsum_4x_lane32(p3), bs3), _mm_cvtepi8_epi32(_mm_srli_si128(sc_all, 12)))), _mm_mul_ps(vd, xd3), vsum0);
+        }
+
+        // Row 1
+        {
+            const uint8_t* q_ptr = qs1 + i * 96;
+            uint64_t km[4];
+            std::memcpy(km, q_ptr + 64, 32);
+            __m512i raw64 = _mm512_loadu_si512((const __m512i*)q_ptr);
+            __m512i q0 = _mm512_and_si512(raw64, mask03);
+            __m512i q1 = _mm512_and_si512(_mm512_srli_epi16(raw64, 2), mask03);
+            __m512i q2 = _mm512_and_si512(_mm512_srli_epi16(raw64, 4), mask03);
+            __m512i q3 = _mm512_and_si512(_mm512_srli_epi16(raw64, 6), mask03);
+
+            __m512i p0 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), _mm512_mask_add_epi8(q0, (__mmask64)km[0], q0, v_four), x0);
+            __m512i p1 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), _mm512_mask_add_epi8(q1, (__mmask64)km[1], q1, v_four), x1);
+            __m512i p2 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), _mm512_mask_add_epi8(q2, (__mmask64)km[2], q2, v_four), x2);
+            __m512i p3 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), _mm512_mask_add_epi8(q3, (__mmask64)km[3], q3, v_four), x3);
+
+            __m128i sc_all = _mm_loadu_si128((const __m128i*)meta1[i].scales);
+            __m128 vd = _mm_set1_ps(meta1[i].d);
+            vsum1 = _mm_fmadd_ps(_mm_cvtepi32_ps(_mm_mullo_epi32(_mm_sub_epi32(hsum_4x_lane32(p0), bs0), _mm_cvtepi8_epi32(sc_all))),                     _mm_mul_ps(vd, xd0), vsum1);
+            vsum1 = _mm_fmadd_ps(_mm_cvtepi32_ps(_mm_mullo_epi32(_mm_sub_epi32(hsum_4x_lane32(p1), bs1), _mm_cvtepi8_epi32(_mm_srli_si128(sc_all, 4)))),  _mm_mul_ps(vd, xd1), vsum1);
+            vsum1 = _mm_fmadd_ps(_mm_cvtepi32_ps(_mm_mullo_epi32(_mm_sub_epi32(hsum_4x_lane32(p2), bs2), _mm_cvtepi8_epi32(_mm_srli_si128(sc_all, 8)))),  _mm_mul_ps(vd, xd2), vsum1);
+            vsum1 = _mm_fmadd_ps(_mm_cvtepi32_ps(_mm_mullo_epi32(_mm_sub_epi32(hsum_4x_lane32(p3), bs3), _mm_cvtepi8_epi32(_mm_srli_si128(sc_all, 12)))), _mm_mul_ps(vd, xd3), vsum1);
+        }
+    }
+    out0 = hsum_m128_ps(vsum0);
+    out1 = hsum_m128_ps(vsum1);
+}
+
 inline float vec_dot_soa(DType dt, const uint8_t* qs, const uint8_t* meta, const BlockQ8_32* x, int k) {
-    if (dt == DType::IQ4_XS) {
+    if (dt == DType::Q3_K) {
+        return vec_dot_q3_k_soa_avx512(qs, reinterpret_cast<const MetaQ3_K*>(meta), x, k);
+    } else if (dt == DType::IQ4_XS) {
         return vec_dot_iq4_xs_soa_avx512(qs, reinterpret_cast<const MetaIQ4_XS*>(meta), x, k);
     } else if (dt == DType::Q4_K) {
         return vec_dot_q4_k_soa_avx512(qs, reinterpret_cast<const MetaQ4_K*>(meta), x, k);
@@ -535,7 +692,10 @@ inline void vec_dot_soa_pair(DType dt,
                              const uint8_t* qs0, const uint8_t* meta0,
                              const uint8_t* qs1, const uint8_t* meta1,
                              const BlockQ8_32* x, int k, float& o0, float& o1) {
-    if (dt == DType::IQ4_XS) {
+    if (dt == DType::Q3_K) {
+        vec_dot_q3_k_pair_avx512(qs0, reinterpret_cast<const MetaQ3_K*>(meta0),
+                                 qs1, reinterpret_cast<const MetaQ3_K*>(meta1), x, k, o0, o1);
+    } else if (dt == DType::IQ4_XS) {
         vec_dot_iq4_xs_pair_avx512(qs0, reinterpret_cast<const MetaIQ4_XS*>(meta0),
                                    qs1, reinterpret_cast<const MetaIQ4_XS*>(meta1), x, k, o0, o1);
     } else if (dt == DType::Q4_K) {
@@ -623,15 +783,25 @@ void CpuMoePool::dispatch_phase(int ph) {
     }
 }
 
-// ---- P0: preemptible shared-L3 prefetch (runs on a dedicated worker phase) ----
-void CpuMoePool::start_l3_prefetch(const PfBlob* blobs, int n_blobs) {
+// ---- P0: preemptible core-aligned L2/L3 prefetch (runs across all n_threads_ cores!) ----
+void CpuMoePool::start_l3_prefetch(const PfBlob* blobs, int n_blobs,
+                                   const uint32_t* abort_gpu_seq, uint32_t target_seq) {
     if (n_threads_ <= 1 || n_blobs <= 0) return;
+    if (!pinned_cores_.empty()) {
+        thread_local int tl_pinned = -1;
+        if (tl_pinned != pinned_cores_[0]) {
+            pin_to_core(pinned_cores_[0]);
+            tl_pinned = pinned_cores_[0];
+        }
+    }
     if (n_blobs > PF_MAX_BLOBS) n_blobs = PF_MAX_BLOBS;
     for (int i = 0; i < n_blobs; ++i) {
-        pf_ptr_[i]   = blobs[i].ptr;
-        pf_bytes_[i] = blobs[i].bytes;
+        pf_ptr_[i]    = blobs[i].ptr;
+        pf_layout_[i] = blobs[i].layout;
     }
-    pf_n_blobs_ = n_blobs;
+    pf_n_blobs_     = n_blobs;
+    pf_gpu_seq_ptr_ = abort_gpu_seq;
+    pf_target_seq_  = target_seq;
     pf_abort_.store(0, std::memory_order_relaxed);
     pf_remaining_.store(n_threads_ - 1, std::memory_order_release);
     phase_.store(7, std::memory_order_release);
@@ -642,6 +812,11 @@ void CpuMoePool::start_l3_prefetch(const PfBlob* blobs, int n_blobs) {
     }
 }
 
+void CpuMoePool::run_caller_prefetch_shard() {
+    if (n_threads_ <= 1 || pf_n_blobs_ <= 0) return;
+    exec_prefetch_shard(0);
+}
+
 void CpuMoePool::finish_l3_prefetch() {
     if (n_threads_ <= 1) return;
     pf_abort_.store(1, std::memory_order_release);
@@ -649,57 +824,81 @@ void CpuMoePool::finish_l3_prefetch() {
 }
 
 void CpuMoePool::exec_prefetch_shard(int tid) {
-    static const bool pf_touch = [] {
+    // Mode: "touch" (default, real SIMD streaming load into this core's 1 MiB L2 + 16 MiB shared L3)
+    //       "hint"  (software _mm_prefetch T2 + 1 byte touch per 4 KiB page)
+    static const bool pf_hint_only = [] {
         const char* e = std::getenv("Q4E_XLAYER_PF_MODE");
-        return e && (e[0] == 't' || e[0] == 'T');
+        return e && (e[0] == 'h' || e[0] == 'H');
     }();
-    const int nw = n_threads_ - 1;
-    const int shard = tid - 1;
-    if (shard < 0 || nw <= 0 || pf_n_blobs_ <= 0) return;
-    size_t total = 0;
-    for (int i = 0; i < pf_n_blobs_; ++i) total += pf_bytes_[i];
-    if (total == 0) return;
-    const size_t begin = (total * (size_t)shard) / (size_t)nw;
-    const size_t end   = (total * (size_t)(shard + 1)) / (size_t)nw;
-    constexpr size_t CHUNK = 16 * 1024;  // abort granularity ~0.3-0.5 us
-    size_t done = 0;
-    for (int i = 0; i < pf_n_blobs_; ++i) {
-        const size_t b0 = done;
-        const size_t b1 = done + pf_bytes_[i];
-        done = b1;
-        size_t s = (begin > b0) ? begin : b0;
-        size_t e = (end < b1) ? end : b1;
-        if (s >= e) continue;
-        const uint8_t* p = pf_ptr_[i];
-        // Convert the global byte range back to blob-relative offsets (b0 is the blob's base).
-        size_t sr = (s - b0) & ~size_t(63);
-        const size_t er = e - b0;
-        __m512i acc = _mm512_setzero_si512();
-        while (sr < er) {
-            const size_t step_end = (sr + CHUNK < er) ? (sr + CHUNK) : er;
-            for (size_t off = sr; off < step_end; off += 64) {
-                if (pf_touch) {
-                    // Real line loads pull the line through private L1/L2 and spill it into the
-                    // shared 16 MiB L3 for the (possibly different) worker that later reads it.
-                    acc = _mm512_xor_si512(acc, _mm512_loadu_si512(reinterpret_cast<const void*>(p + off)));
-                } else {
-                    _mm_prefetch(reinterpret_cast<const char*>(p + off), _MM_HINT_T2);
-                }
-                if ((off & 4095) == 0) {
-                    volatile uint8_t sink = p[off];
-                    (void)sink;
-                }
-            }
-            pf_bytes_fetched_.fetch_add(step_end - sr, std::memory_order_relaxed);
-            sr = step_end;
-            if (pf_abort_.load(std::memory_order_acquire)) {
-                pf_aborts_.fetch_add(1, std::memory_order_relaxed);
-                asm volatile("" :: "v"(acc) : "memory");
-                return;
-            }
+    const int nt = n_threads_;
+    if (tid < 0 || tid >= nt || pf_n_blobs_ <= 0) return;
+
+    auto should_abort = [&]() -> bool {
+        if (pf_gpu_seq_ptr_ != nullptr) {
+            const uint32_t gs = __atomic_load_n(pf_gpu_seq_ptr_, __ATOMIC_ACQUIRE);
+            if ((int32_t)(gs - pf_target_seq_) >= 0) return true;
         }
-        asm volatile("" :: "v"(acc) : "memory");
+        return pf_abort_.load(std::memory_order_acquire) != 0;
+    };
+
+    constexpr size_t CHUNK = 4096; // ~0.12 us abort granularity -> zero barrier bubble when GPU arrives!
+    __m512i acc = _mm512_setzero_si512();
+    bool aborted = false;
+    uint64_t local_fetched = 0;
+
+    auto stream_range = [&](const uint8_t* base, size_t off_beg, size_t off_end) -> bool {
+        size_t sr = off_beg & ~size_t(63);
+        const size_t er = off_end;
+        while (sr < er) {
+            if (should_abort()) { aborted = true; return false; }
+            const size_t step_end = (sr + CHUNK < er) ? (sr + CHUNK) : er;
+            if (!pf_hint_only) {
+                for (size_t off = sr; off < step_end; off += 64) {
+                    acc = _mm512_xor_si512(acc, _mm512_loadu_si512(reinterpret_cast<const void*>(base + off)));
+                }
+            } else {
+                volatile uint8_t sink = base[sr];
+                (void)sink;
+                for (size_t off = sr; off < step_end; off += 64) {
+                    _mm_prefetch(reinterpret_cast<const char*>(base + off), _MM_HINT_T2);
+                }
+            }
+            local_fetched += (step_end - sr);
+            sr = step_end;
+        }
+        return true;
+    };
+
+    // Prefetch up to 3 top-confidence blobs (3 x 208 KiB = 624 KiB/core < 1 MiB private L2!)
+    // partitioned identically across [0 .. nt-1] so each core warms its OWN L2 + shared L3
+    // WITHOUT overflowing 1 MiB private L2 or evicting earlier prefetched blobs / dec_y_tls_!
+    const int d_r0 = (n_embd_ * tid) / nt;
+    const int d_r1 = (n_embd_ * (tid + 1)) / nt;
+    const int gu_r0 = (2 * n_ff_exp_ * tid) / nt;
+    const int gu_r1 = (2 * n_ff_exp_ * (tid + 1)) / nt;
+    const size_t nb_gu = (size_t)(n_embd_ / 256);
+    const size_t nb_d  = (size_t)(n_ff_exp_ / 256);
+    const int max_l2_blobs = std::min(pf_n_blobs_, 3);
+
+    for (int i = 0; i < max_l2_blobs; ++i) {
+        const uint8_t* p = pf_ptr_[i];
+        const ExpertLayerLayout* L = pf_layout_[i];
+        if (!p || !L) continue;
+
+        const size_t gu_qs_row   = nb_gu * soa_qs_bytes_per_block(L->gu_dtype);
+        const size_t gu_meta_row = nb_gu * soa_meta_bytes_per_block(L->gu_dtype);
+        const size_t d_qs_row    = nb_d  * soa_qs_bytes_per_block(L->d_dtype);
+        const size_t d_meta_row  = nb_d  * soa_meta_bytes_per_block(L->d_dtype);
+
+        if (!stream_range(p + L->gu_qs_off,   (size_t)gu_r0 * gu_qs_row,   (size_t)gu_r1 * gu_qs_row))   break;
+        if (!stream_range(p + L->gu_meta_off, (size_t)gu_r0 * gu_meta_row, (size_t)gu_r1 * gu_meta_row)) break;
+        if (!stream_range(p + L->d_qs_off,    (size_t)d_r0  * d_qs_row,    (size_t)d_r1  * d_qs_row))    break;
+        if (!stream_range(p + L->d_meta_off,  (size_t)d_r0  * d_meta_row,  (size_t)d_r1  * d_meta_row))  break;
     }
+
+    if (local_fetched > 0) pf_bytes_fetched_.fetch_add(local_fetched, std::memory_order_relaxed);
+    if (aborted) pf_aborts_.fetch_add(1, std::memory_order_relaxed);
+    asm volatile("" :: "v"(acc) : "memory");
 }
 
 void CpuMoePool::worker_main(int tid) {
@@ -1218,10 +1417,73 @@ static inline void vec_dot_q4_k_ntok_avx512(
     for (int t = 0; t < n_t; ++t) out[t] = sumf[t];
 }
 
+static inline void vec_dot_q3_k_ntok_avx512(
+    const uint8_t* qs, const MetaQ3_K* meta,
+    const BlockQ8_32* const* xs, int n_t, int k, float* out) {
+    const int nb = k / 256;
+    const __m512i mask03 = _mm512_set1_epi8(0x03);
+    const __m512i v_four = _mm512_set1_epi8(0x04);
+    const __m128i idx_d  = _mm_setr_epi32(0, 0, 1, 1);
+    const __m128i idx_d2 = _mm_setr_epi32(2, 2, 3, 3);
+    __m128 vsum[5] = {_mm_setzero_ps(), _mm_setzero_ps(), _mm_setzero_ps(), _mm_setzero_ps(), _mm_setzero_ps()};
+
+    for (int i = 0; i < nb; ++i) {
+        if (i + 1 < nb) {
+            _mm_prefetch((const char*)(qs + (i + 1) * 96), _MM_HINT_T0);
+            _mm_prefetch((const char*)(qs + (i + 1) * 96 + 64), _MM_HINT_T0);
+        }
+        // Unpack 256 3-bit weights ONCE across all n_t tokens!
+        const uint8_t* q_ptr = qs + i * 96;
+        uint64_t km[4];
+        std::memcpy(km, q_ptr + 64, 32);
+        __m512i raw64 = _mm512_loadu_si512((const __m512i*)q_ptr);
+
+        __m512i q0 = _mm512_and_si512(raw64, mask03);
+        __m512i q1 = _mm512_and_si512(_mm512_srli_epi16(raw64, 2), mask03);
+        __m512i q2 = _mm512_and_si512(_mm512_srli_epi16(raw64, 4), mask03);
+        __m512i q3 = _mm512_and_si512(_mm512_srli_epi16(raw64, 6), mask03);
+
+        __m512i w0 = _mm512_mask_add_epi8(q0, (__mmask64)km[0], q0, v_four);
+        __m512i w1 = _mm512_mask_add_epi8(q1, (__mmask64)km[1], q1, v_four);
+        __m512i w2 = _mm512_mask_add_epi8(q2, (__mmask64)km[2], q2, v_four);
+        __m512i w3 = _mm512_mask_add_epi8(q3, (__mmask64)km[3], q3, v_four);
+
+        __m128i sc_all = _mm_loadu_si128((const __m128i*)meta[i].scales);
+        __m128i sc0 = _mm_cvtepi8_epi32(sc_all);
+        __m128i sc1 = _mm_cvtepi8_epi32(_mm_srli_si128(sc_all, 4));
+        __m128i sc2 = _mm_cvtepi8_epi32(_mm_srli_si128(sc_all, 8));
+        __m128i sc3 = _mm_cvtepi8_epi32(_mm_srli_si128(sc_all, 12));
+        __m128 vd_blk = _mm_set1_ps(meta[i].d);
+
+        for (int t = 0; t < n_t; ++t) {
+            const BlockQ8_32& xb = xs[t][i];
+            __m512i p0 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w0, _mm512_load_si512((const __m512i*)(xb.qs +   0)));
+            __m512i p1 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w1, _mm512_load_si512((const __m512i*)(xb.qs +  64)));
+            __m512i p2 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w2, _mm512_load_si512((const __m512i*)(xb.qs + 128)));
+            __m512i p3 = _mm512_dpbusd_epi32(_mm512_setzero_si512(), w3, _mm512_load_si512((const __m512i*)(xb.qs + 192)));
+
+            __m128i c0 = _mm_sub_epi32(hsum_4x_lane32(p0), _mm_loadu_si128((const __m128i*)(xb.bsum16_x4 +  0)));
+            __m128i c1 = _mm_sub_epi32(hsum_4x_lane32(p1), _mm_loadu_si128((const __m128i*)(xb.bsum16_x4 +  4)));
+            __m128i c2 = _mm_sub_epi32(hsum_4x_lane32(p2), _mm_loadu_si128((const __m128i*)(xb.bsum16_x4 +  8)));
+            __m128i c3 = _mm_sub_epi32(hsum_4x_lane32(p3), _mm_loadu_si128((const __m128i*)(xb.bsum16_x4 + 12)));
+
+            __m128 xd_lo = _mm_loadu_ps(xb.d + 0);
+            __m128 xd_hi = _mm_loadu_ps(xb.d + 4);
+            vsum[t] = _mm_fmadd_ps(_mm_cvtepi32_ps(_mm_mullo_epi32(c0, sc0)), _mm_mul_ps(vd_blk, _mm_permutevar_ps(xd_lo, idx_d)),  vsum[t]);
+            vsum[t] = _mm_fmadd_ps(_mm_cvtepi32_ps(_mm_mullo_epi32(c1, sc1)), _mm_mul_ps(vd_blk, _mm_permutevar_ps(xd_lo, idx_d2)), vsum[t]);
+            vsum[t] = _mm_fmadd_ps(_mm_cvtepi32_ps(_mm_mullo_epi32(c2, sc2)), _mm_mul_ps(vd_blk, _mm_permutevar_ps(xd_hi, idx_d)),  vsum[t]);
+            vsum[t] = _mm_fmadd_ps(_mm_cvtepi32_ps(_mm_mullo_epi32(c3, sc3)), _mm_mul_ps(vd_blk, _mm_permutevar_ps(xd_hi, idx_d2)), vsum[t]);
+        }
+    }
+    for (int t = 0; t < n_t; ++t) out[t] = hsum_m128_ps(vsum[t]);
+}
+
 static inline void vec_dot_soa_ntok(
     DType dt, const uint8_t* qs, const uint8_t* meta,
     const BlockQ8_32* const* xs, int n_t, int k, float* out) {
-    if (dt == DType::IQ4_XS) {
+    if (dt == DType::Q3_K) {
+        vec_dot_q3_k_ntok_avx512(qs, reinterpret_cast<const MetaQ3_K*>(meta), xs, n_t, k, out);
+    } else if (dt == DType::IQ4_XS) {
         vec_dot_iq4_xs_ntok_avx512(qs, reinterpret_cast<const MetaIQ4_XS*>(meta), xs, n_t, k, out);
     } else if (dt == DType::Q4_K) {
         vec_dot_q4_k_ntok_avx512(qs, reinterpret_cast<const MetaQ4_K*>(meta), xs, n_t, k, out);

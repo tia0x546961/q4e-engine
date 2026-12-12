@@ -366,6 +366,10 @@ void gpu_fuse_lora_q8_0(void* d_w_q8_0, const void* d_lora_a, const void* d_lora
 void gpu_fuse_lora_nvfp4(void* d_w_nvfp4, const void* d_lora_a, const void* d_lora_b,
                          DType lora_dt, int rank, float scale, int N, int K, cudaStream_t stream);
 
+// Boot-time dense F32/F16/BF16 -> BlockQ8_0 shadow quantizer (for fast DP4A cross-layer router hint!)
+void gpu_quantize_dense_to_q8_0(const void* d_src, DType src_dt, void* d_dst_q8_0,
+                                int N, int K, cudaStream_t stream);
+
 // Elementwise / Shared Expert / MTP / cvec helpers
 void gpu_silu_mul(const float* gate, const float* up, float* out, int n, cudaStream_t stream);
 void gpu_shexp_gate_add(float* dst, const float* moe_out, const float* shexp_out,

@@ -1375,6 +1375,8 @@ int main(int argc, char** argv) {
         else if (a == "--no-mtp")         { opts.enable_mtp = false; opts.mtp_draft_k = 0; }
         else if (a == "--dynamic-hot")    opts.enable_dynamic_hot = true;
         else if (a == "--no-dynamic-hot") opts.enable_dynamic_hot = false;
+        else if (a == "--cold-q3k")       opts.use_cold_q3k = true;
+        else if (a == "--no-cold-q3k")    opts.use_cold_q3k = false;
         else if (a == "--profile")        opts.profile_path = need();
         else if (a == "--lora")           opts.lora_gguf_path = need();
         else if (a == "--lora-scale")     opts.lora_scale = std::strtof(need(), nullptr);

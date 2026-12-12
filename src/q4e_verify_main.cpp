@@ -91,6 +91,10 @@ int main(int argc, char** argv) {
     std::string bench_out;
     int  bench_reps = 3;
     uint64_t seed = 42;
+    std::string kl_dump_path;
+    std::string kl_eval_path;
+    std::string kl_suite_path;
+    int kl_steps = 200;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -127,6 +131,8 @@ int main(int argc, char** argv) {
         else if (a == "--cvec-scale" && i + 1 < argc) opts.cvec_scale = std::strtof(argv[++i], nullptr);
         else if (a == "--dynamic-hot") opts.enable_dynamic_hot = true;
         else if (a == "--no-dynamic-hot") opts.enable_dynamic_hot = false;
+        else if (a == "--cold-q3k") opts.use_cold_q3k = true;
+        else if (a == "--no-cold-q3k") opts.use_cold_q3k = false;
         else if (a == "--threads" && i + 1 < argc) opts.cpu_threads = std::atoi(argv[++i]);
         else if (a == "--dump-logits" && i + 1 < argc) dump_logits_path = argv[++i];
         else if (a == "--calibrate" && i + 1 < argc) calibrate_out = argv[++i];
@@ -139,12 +145,163 @@ int main(int argc, char** argv) {
         else if (a == "--bench" && i + 1 < argc) bench_suite = argv[++i];
         else if (a == "--bench-reps" && i + 1 < argc) bench_reps = std::atoi(argv[++i]);
         else if (a == "--bench-out" && i + 1 < argc) bench_out = argv[++i];
+        else if (a == "--kl-dump" && i + 1 < argc) kl_dump_path = argv[++i];
+        else if (a == "--kl-eval" && i + 1 < argc) kl_eval_path = argv[++i];
+        else if (a == "--kl-suite" && i + 1 < argc) kl_suite_path = argv[++i];
+        else if (a == "--kl-steps" && i + 1 < argc) kl_steps = std::max(1, std::atoi(argv[++i]));
     }
 
     try {
         q4e::Qwen4Engine eng;
         eng.load(opts);
         eng.set_debug_layer_norms(debug);
+        (void)seed;
+
+        // ---- 800-Position Teacher-Forced M=1 Top-1 & Forward-KL Quality Gate ----
+        if (!kl_dump_path.empty() || !kl_eval_path.empty()) {
+            const int V = (int)eng.config().n_vocab;
+            constexpr int TOPK = 64;
+            struct KlPosRef {
+                float   lse;
+                int32_t top_ids[TOPK];
+                float   top_logits[TOPK];
+            };
+            std::vector<std::string> prompt_files;
+            if (!kl_suite_path.empty()) {
+                std::ifstream sf(kl_suite_path);
+                if (!sf) { fprintf(stderr, "FATAL: cannot open kl suite %s\n", kl_suite_path.c_str()); return 1; }
+                std::string line;
+                while (std::getline(sf, line)) {
+                    while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+                    if (line.empty() || line[0] == '#') continue;
+                    std::vector<std::string> f;
+                    std::stringstream ss(line);
+                    std::string tok;
+                    while (std::getline(ss, tok, '|')) f.push_back(tok);
+                    if (f.size() >= 6 && prompt_files.size() < 4) prompt_files.push_back(f[5]);
+                }
+            } else {
+                prompt_files = {
+                    "/mnt/data/ai-models/engine/bench/prompts/code.txt",
+                    "/mnt/data/ai-models/engine/bench/prompts/stem.txt",
+                    "/mnt/data/ai-models/engine/bench/prompts/zh_direct.txt",
+                    "/mnt/data/ai-models/engine/bench/prompts/zh_think.txt",
+                };
+            }
+
+            if (!kl_dump_path.empty()) {
+                std::ofstream out(kl_dump_path, std::ios::binary);
+                if (!out) { fprintf(stderr, "FATAL: cannot create %s\n", kl_dump_path.c_str()); return 1; }
+                uint32_t magic = 0x4B4C3634u; // "KL64"
+                uint32_t n_seq = (uint32_t)prompt_files.size();
+                out.write(reinterpret_cast<const char*>(&magic), 4);
+                out.write(reinterpret_cast<const char*>(&n_seq), 4);
+                std::vector<float> lg(V);
+                std::vector<int32_t> idx(V);
+                for (int i = 0; i < V; ++i) idx[i] = i;
+                int total_pos = 0;
+
+                for (const auto& pfile : prompt_files) {
+                    std::ifstream pf(pfile);
+                    std::string ptxt((std::istreambuf_iterator<char>(pf)), std::istreambuf_iterator<char>());
+                    auto p_ids = eng.tokenizer().encode(ptxt, true);
+                    eng.reset_state();
+                    q4e::SamplingParams gp; gp.temperature = 0.0f; gp.max_tokens = kl_steps;
+                    auto gen = eng.generate(p_ids, gp);
+                    uint32_t plen = (uint32_t)p_ids.size();
+                    uint32_t glen = (uint32_t)gen.size();
+                    out.write(reinterpret_cast<const char*>(&plen), 4);
+                    out.write(reinterpret_cast<const char*>(p_ids.data()), plen * 4);
+                    out.write(reinterpret_cast<const char*>(&glen), 4);
+                    out.write(reinterpret_cast<const char*>(gen.data()), glen * 4);
+
+                    // Teacher-forced M=1 forward along identical trajectory
+                    eng.reset_state();
+                    eng.forward_tokens(p_ids.data(), (int)p_ids.size(), lg.data());
+                    for (uint32_t s = 0; s < glen; ++s) {
+                        if (s > 0) eng.decode_one(gen[s - 1], lg.data());
+                        float mx = lg[0];
+                        for (int v = 1; v < V; ++v) if (lg[v] > mx) mx = lg[v];
+                        double esum = 0.0;
+                        for (int v = 0; v < V; ++v) esum += std::exp((double)lg[v] - (double)mx);
+                        KlPosRef rec{};
+                        rec.lse = (float)((double)mx + std::log(esum));
+                        std::partial_sort(idx.begin(), idx.begin() + TOPK, idx.end(),
+                                          [&](int32_t a, int32_t b) { return lg[a] > lg[b]; });
+                        for (int k = 0; k < TOPK; ++k) {
+                            rec.top_ids[k]    = idx[k];
+                            rec.top_logits[k] = lg[idx[k]];
+                        }
+                        out.write(reinterpret_cast<const char*>(&rec), sizeof(rec));
+                        total_pos++;
+                    }
+                }
+                printf("[kl-dump] Saved %d teacher-forced M=1 reference positions to %s\n", total_pos, kl_dump_path.c_str());
+                return 0;
+            } else {
+                std::ifstream in(kl_eval_path, std::ios::binary);
+                if (!in) { fprintf(stderr, "FATAL: cannot open %s\n", kl_eval_path.c_str()); return 1; }
+                uint32_t magic = 0, n_seq = 0;
+                in.read(reinterpret_cast<char*>(&magic), 4);
+                in.read(reinterpret_cast<char*>(&n_seq), 4);
+                if (magic != 0x4B4C3634u) { fprintf(stderr, "FATAL: bad KL64 magic\n"); return 1; }
+
+                std::vector<float> lg(V);
+                int total_pos = 0, top1_match = 0;
+                double sum_kl = 0.0, max_kl = 0.0;
+                for (uint32_t si = 0; si < n_seq; ++si) {
+                    uint32_t plen = 0, glen = 0;
+                    in.read(reinterpret_cast<char*>(&plen), 4);
+                    std::vector<int32_t> p_ids(plen);
+                    in.read(reinterpret_cast<char*>(p_ids.data()), plen * 4);
+                    in.read(reinterpret_cast<char*>(&glen), 4);
+                    std::vector<int32_t> gen(glen);
+                    in.read(reinterpret_cast<char*>(gen.data()), glen * 4);
+
+                    eng.reset_state();
+                    eng.forward_tokens(p_ids.data(), (int)p_ids.size(), lg.data());
+                    for (uint32_t s = 0; s < glen; ++s) {
+                        if (s > 0) eng.decode_one(gen[s - 1], lg.data());
+                        KlPosRef ref{};
+                        in.read(reinterpret_cast<char*>(&ref), sizeof(ref));
+
+                        int best_v = 0;
+                        float mx = lg[0];
+                        for (int v = 1; v < V; ++v) {
+                            if (lg[v] > mx) { mx = lg[v]; best_v = v; }
+                        }
+                        if (best_v == ref.top_ids[0]) top1_match++;
+
+                        double q_esum = 0.0;
+                        for (int v = 0; v < V; ++v) q_esum += std::exp((double)lg[v] - (double)mx);
+                        double q_lse = (double)mx + std::log(q_esum);
+
+                        double p_mass = 0.0, q_mass = 0.0, kl = 0.0;
+                        for (int k = 0; k < TOPK; ++k) {
+                            int id = ref.top_ids[k];
+                            double log_p = (double)ref.top_logits[k] - (double)ref.lse;
+                            double p = std::exp(log_p);
+                            double log_q = (double)lg[id] - q_lse;
+                            double q = std::exp(log_q);
+                            p_mass += p;
+                            q_mass += q;
+                            if (p > 1e-15) kl += p * (log_p - log_q);
+                        }
+                        double p_rem = std::max(0.0, 1.0 - p_mass);
+                        double q_rem = std::max(1e-15, 1.0 - q_mass);
+                        if (p_rem > 1e-12) kl += p_rem * std::log(p_rem / q_rem);
+                        if (kl < 0.0) kl = 0.0;
+                        sum_kl += kl;
+                        if (kl > max_kl) max_kl = kl;
+                        total_pos++;
+                    }
+                }
+                printf("[kl-eval] positions=%d | Top-1=%.2f%% (%d/%d) | meanKL=%.5f | maxKL=%.4f\n",
+                       total_pos, 100.0 * (double)top1_match / std::max(1, total_pos),
+                       top1_match, total_pos, sum_kl / std::max(1, total_pos), max_kl);
+                return 0;
+            }
+        }
 
         // ---- In-process A/B bench suite: load model ONCE, sweep prompts x reps ----
         if (!bench_suite.empty()) {

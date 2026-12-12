@@ -5897,7 +5897,7 @@ void dispatch_linear(const void* W, DType dt, const float* X, float* Y,
             dim3 tgrid((N + WARPS_PER_BLK - 1) / WARPS_PER_BLK, (M + TBM - 1) / TBM);
             switch (dt) {
                 case DType::Q8_0:
-                    if (N <= 1024 && K >= 2048) {
+                    if ((N <= 128 && K >= 2048) || (N <= 1024 && K >= 4096)) {
                         dim3 g4(N, (M + TBM - 1) / TBM);
                         linear_q8_0_dp4a_tile_kernel<ACCUM, TBM, 4><<<g4, threads, 0, s>>>((const BlockQ8_0*)W, xq, Y, M, N, K, scale);
                     } else {
@@ -5929,8 +5929,8 @@ void dispatch_linear(const void* W, DType dt, const float* X, float* Y,
 
     switch (dt) {
         case DType::Q8_0:
-            // Use 4 warps/row when N <= 1024 and K >= 2048 (saturates all 26 SMs on hc_down_inject & shexp!)
-            if (N <= 1024 && K >= 2048) {
+            // Use 4 warps/row when N <= 128 && K >= 2048 or N <= 1024 && K >= 4096 (avoids 256-CTA launch flood on N=256, K=2048!)
+            if ((N <= 128 && K >= 2048) || (N <= 1024 && K >= 4096)) {
                 dim3 grid(N, M);
                 linear_q8_0_dp4a_kernel<ACCUM, 4><<<grid, threads, 0, s>>>((const BlockQ8_0*)W, xq, Y, N, K, scale);
             } else {
@@ -7524,94 +7524,122 @@ void gpu_moe_router_publish_mailbox(
 }
 
 // P0: cross-layer L3 prefetch hint. Reads predicted router logits [M, 256] produced
-// one layer earlier, keeps the per-token Top-16 (softmax w >= min_w), filters hot
-// experts, and publishes up to n_pf unique COLD expert ids into the target layer's
-// mapped mailbox. One block, 256 threads, ~1-2 us; fully CUDA-Graph compatible.
+// one layer earlier (right after layer l-1's real router), computes ALL M tokens'
+// exact Top-16 renormalized softmax IN PARALLEL (1 warp = 1 token, 16-pass warp shuffle,
+// zero O(n^2) loops!), filters hot experts, and publishes up to n_pf unique COLD expert
+// ids into target layer `layer`'s mapped mailbox. ~1.2 us; 100% CUDA-Graph compatible.
 __global__ void xlayer_prefetch_hint_kernel(
     const float* __restrict__ logits,
     const uint8_t* const* __restrict__ hot_ptrs,
     MoeMailboxSlot* __restrict__ d_mb,
     int M, int n_exp, int layer, uint32_t seq_arg,
     const uint32_t* __restrict__ d_base_seq_ptr, int n_pf, float min_w) {
-    const int tid = threadIdx.x;
-    __shared__ float s_log[256];
-    __shared__ float s_maxw[256];   // best predicted (top-16 renormalized) weight per expert id
-    __shared__ float s_red[8];
-    __shared__ float s_sum16;
-    __shared__ int   s_cand[256];
+    const int tid  = threadIdx.x;
+    const int wid  = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ int s_maxw_bits[256]; // float bits of best predicted top-16 renormalized weight (all >= 0)
     const uint32_t seq = d_base_seq_ptr
         ? (*d_base_seq_ptr + (uint32_t)(layer + 1)) : seq_arg;
-    s_maxw[tid] = 0.0f;
+    s_maxw_bits[tid] = 0;
     __syncthreads();
 
-    for (int m = 0; m < M; ++m) {
+    // Warp-per-token parallel Softmax + Top-16 selection (8 warps cover M <= 8 in 1 pass!)
+    for (int m = wid; m < M; m += 8) {
         const float* lg = logits + (size_t)m * n_exp;
-        s_log[tid] = (tid < n_exp) ? lg[tid] : -3.0e38f;
-        s_cand[tid] = 0;
-        if (tid == 0) s_sum16 = 0.0f;
-        __syncthreads();
+        float v[8];
+        float mx = -3.0e38f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int idx = j * 32 + lane;
+            const float x = (idx < n_exp) ? lg[idx] : -3.0e38f;
+            v[j] = x;
+            mx = fmaxf(mx, x);
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, off));
 
-        // block max (8 warps in parallel)
-        float v = s_log[tid];
         #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
-        if ((tid & 31) == 0) s_red[tid >> 5] = v;
-        __syncthreads();
-        float vmax = s_red[0];
-        #pragma unroll
-        for (int i = 1; i < 8; ++i) vmax = fmaxf(vmax, s_red[i]);
+        for (int j = 0; j < 8; ++j) {
+            const int idx = j * 32 + lane;
+            v[j] = (idx < n_exp) ? __expf(v[j] - mx) : 0.0f;
+        }
 
-        // block sum of exp
-        float e = (tid < n_exp) ? __expf(s_log[tid] - vmax) : 0.0f;
-        float wsum = e;
+        int   top_id = -1;
+        float top_p  = 0.0f;
+        float sum16  = 0.0f;
         #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) wsum += __shfl_xor_sync(0xFFFFFFFFu, wsum, off);
-        if ((tid & 31) == 0) s_red[tid >> 5] = wsum;
-        __syncthreads();
-        float ssum = 0.0f;
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) ssum += s_red[i];
-        const float p = (tid < n_exp) ? (e / ssum) : 0.0f;
+        for (int k = 0; k < 16; ++k) {
+            float bp = -1.0f;
+            int   bi = 0;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                if (v[j] > bp) { bp = v[j]; bi = j * 32 + lane; }
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float op = __shfl_xor_sync(0xFFFFFFFFu, bp, off);
+                const int   oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+                if (op > bp || (op == bp && oi < bi)) { bp = op; bi = oi; }
+            }
+            if ((bi & 31) == lane) {
+                const int jj = bi >> 5;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) if (j == jj) v[j] = -2.0f;
+            }
+            if (lane == k) {
+                top_id = bi;
+                top_p  = bp;
+            }
+            sum16 += bp;
+        }
 
-        // exact Top-16 membership via O(n) rank (ties: lower id first)
-        int rank = 1 << 20;
-        if (tid < n_exp) {
-            const float mine = s_log[tid];
-            rank = 0;
-            for (int j = 0; j < n_exp; ++j) {
-                const float a = s_log[j];
-                if (a > mine || (a == mine && j < tid)) ++rank;
+        if (lane < 16 && top_id >= 0 && top_id < n_exp) {
+            const float pn = top_p / fmaxf(sum16, 1e-20f);
+            if (pn >= min_w && hot_ptrs[top_id] == nullptr) {
+                atomicMax(&s_maxw_bits[top_id], __float_as_int(pn));
             }
         }
-        if (rank < 16) atomicAdd(&s_sum16, p);
-        __syncthreads();
-        // Match the real router's renormalized top-k weight scale, not raw 1/256 softmax.
-        const float pn = (rank < 16) ? (p / fmaxf(s_sum16, 1e-20f)) : 0.0f;
-        s_cand[tid] = (pn >= min_w) ? 1 : 0;
-        __syncthreads();
-        if (tid < n_exp && s_cand[tid] && hot_ptrs[tid] == nullptr) {
-            atomicMax(reinterpret_cast<int*>(&s_maxw[tid]), __float_as_int(pn));
-        }
-        __syncthreads();
     }
+    __syncthreads();
 
-    if (tid == 0) {
+    // Warp 0 selects up to n_pf highest-weight unique cold experts via warp shuffle (zero 1280-step serial scan!)
+    if (wid == 0) {
         if (n_pf > MAX_PF_COLD) n_pf = MAX_PF_COLD;
+        float w[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int idx = j * 32 + lane;
+            w[j] = (idx < n_exp) ? __int_as_float(s_maxw_bits[idx]) : 0.0f;
+        }
         int n = 0;
         for (int k = 0; k < n_pf; ++k) {
-            int best = -1;
             float bw = 0.0f;
-            for (int e = 0; e < n_exp; ++e) {
-                const float v = s_maxw[e];
-                if (v > bw) { bw = v; best = e; }
+            int   be = -1;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                if (w[j] > bw) { bw = w[j]; be = j * 32 + lane; }
             }
-            if (best < 0) break;
-            d_mb->prefetch_eids[n++] = best;
-            s_maxw[best] = 0.0f;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float ow = __shfl_xor_sync(0xFFFFFFFFu, bw, off);
+                const int   oe = __shfl_xor_sync(0xFFFFFFFFu, be, off);
+                if (ow > bw || (ow == bw && oe >= 0 && (be < 0 || oe < be))) { bw = ow; be = oe; }
+            }
+            if (be < 0 || bw <= 0.0f) break;
+            if ((be & 31) == lane) {
+                const int jj = be >> 5;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) if (j == jj) w[j] = 0.0f;
+            }
+            if (lane == 0) d_mb->prefetch_eids[n] = be;
+            ++n;
         }
-        d_mb->n_prefetch_cold = n;
-        __threadfence_system();
-        asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(&d_mb->prefetch_seq), "r"(seq) : "memory");
+        if (lane == 0) {
+            d_mb->n_prefetch_cold = n;
+            __threadfence_system();
+            asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(&d_mb->prefetch_seq), "r"(seq) : "memory");
+        }
     }
 }
 
@@ -7707,6 +7735,35 @@ __device__ __forceinline__ float d_load_lora(const void* ptr, DType dt, size_t i
     if (dt == DType::F16)  return d_fp16_to_f32(__ldg(reinterpret_cast<const uint16_t*>(ptr) + idx));
     if (dt == DType::BF16) return d_bf16_to_f32(__ldg(reinterpret_cast<const uint16_t*>(ptr) + idx));
     return __ldg(reinterpret_cast<const float*>(ptr) + idx);
+}
+
+// Boot-Time F32/F16/BF16/Q8_0 -> BlockQ8_0 Shadow Weight Quantizer (1 warp = 1 BlockQ8_0)
+__global__ void quantize_dense_to_q8_0_kernel(
+    const void* __restrict__ src, DType src_dt,
+    BlockQ8_0* __restrict__ dst, int total_blks) {
+    int blk_idx = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (blk_idx >= total_blks) return;
+    int lane = threadIdx.x & 31;
+    if (src_dt == DType::Q8_0) {
+        const BlockQ8_0* sb = static_cast<const BlockQ8_0*>(src) + blk_idx;
+        dst[blk_idx].qs[lane] = sb->qs[lane];
+        if (lane == 0) dst[blk_idx].d = sb->d;
+        return;
+    }
+    const size_t idx = (size_t)blk_idx * 32 + (size_t)lane;
+    const float w = d_load_lora(src, src_dt, idx);
+    float amax = fabsf(w);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    }
+    const float d  = amax / 127.0f;
+    const float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    dst[blk_idx].qs[lane] = (int8_t)__float2int_rn(w * id);
+    if (lane == 0) {
+        __half hd = __float2half_rn(d);
+        memcpy(&dst[blk_idx].d, &hd, sizeof(uint16_t));
+    }
 }
 
 // Boot-Time In-Place Q8_0 Dense LoRA Merger (1 warp = 1 BlockQ8_0, merges W += scale * B @ A in FP32!)
@@ -8109,6 +8166,14 @@ void gpu_fuse_lora_nvfp4(void* d_w_nvfp4, const void* d_lora_a, const void* d_lo
     int total_blks = N * (K >> 8);
     fuse_lora_nvfp4_kernel<<<(total_blks + 7) / 8, 256, 0, stream>>>(
         static_cast<BlockNVFP4*>(d_w_nvfp4), d_lora_a, d_lora_b, lora_dt, rank, scale, N, K);
+}
+
+void gpu_quantize_dense_to_q8_0(const void* d_src, DType src_dt, void* d_dst_q8_0,
+                                int N, int K, cudaStream_t stream) {
+    if (!d_src || !d_dst_q8_0 || N <= 0 || K <= 0 || (K & 31) != 0) return;
+    int total_blks = N * (K >> 5);
+    quantize_dense_to_q8_0_kernel<<<(total_blks + 7) / 8, 256, 0, stream>>>(
+        d_src, src_dt, static_cast<BlockQ8_0*>(d_dst_q8_0), total_blks);
 }
 
 void gpu_expert_multi_lora_down_accum(

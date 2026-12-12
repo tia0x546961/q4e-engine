@@ -49,6 +49,9 @@ target_link_libraries(q4e-server PRIVATE q4e_engine)
 add_executable(build_nvfp4_pack tools/build_nvfp4_pack.cpp)
 target_link_libraries(build_nvfp4_pack PRIVATE q4e_engine)
 
+add_executable(build_cold_q3k_mirror tools/build_cold_q3k_mirror.cpp)
+target_link_libraries(build_cold_q3k_mirror PRIVATE q4e_core)
+
 add_executable(m0_hw_bench bench/m0_hw_bench.cu)
 target_link_libraries(m0_hw_bench PRIVATE CUDA::cudart Threads::Threads)
 target_compile_options(m0_hw_bench PRIVATE

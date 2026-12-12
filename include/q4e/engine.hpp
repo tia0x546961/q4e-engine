@@ -45,6 +45,7 @@ struct EngineOptions {
     float  cold_skip_min_w = 0.0f;  // cache-aware cold expert router skip threshold for rank k>=1 (0=off)
     int    lookup_max_t    = 9;     // max verify tokens (1+drafts) for prompt/history suffix lookup (0=off)
     bool   enable_dynamic_hot = true;  // Live zero-stall ADAPT_FETCH read-only VRAM cache promotion
+    bool   use_cold_q3k    = false; // P1 (opt-in via --cold-q3k): load experts_cold_q3k.q4e, saves ~5.7 GiB DDR5 but fails KL gate (meanKL 0.169 vs 0.041)
     bool   use_mapped_sync = true;  // M2: zero-copy pinned mapped buffers for GPU<->CPU MoE
     bool   force_gpu_moe   = false; // Debug: force all experts onto GPU staging for exact parity A/B
 };
@@ -154,6 +155,8 @@ public:
     int  rebalance_hot_experts(int max_swaps = 16); // M4: hysteretic exclusive VRAM<->RAM hot swap
     bool has_mtp() const { return has_mtp_; }
     bool has_dflash2() const { return dflash2_.is_loaded(); }
+    void set_xlayer_pf_runtime(bool on) { xlayer_pf_runtime_ = on; }
+    bool xlayer_pf_runtime() const { return xlayer_pf_runtime_; }
 
     // Diagnostic dump of per-layer hidden norm / top-5 logits for parity checks
     void set_debug_layer_norms(bool on) { debug_layers_ = on; }
@@ -199,6 +202,7 @@ private:
 
         // MoE Router + Shared Expert
         const void* ffn_gate_inp = nullptr;       DType ffn_gate_inp_dt{};
+        const void* ffn_gate_inp_q8 = nullptr;    // P0: Q8_0 shadow copy of ffn_gate_inp for ~3.5x faster DP4A xlayer hint!
         const void* ffn_gate_inp_shexp = nullptr; DType ffn_gate_inp_shexp_dt{};
         const void* ffn_gate_shexp = nullptr;     DType ffn_gate_shexp_dt{};
         const void* ffn_up_shexp = nullptr;       DType ffn_up_shexp_dt{};
@@ -278,13 +282,18 @@ private:
     size_t   tok_embd_alloc_bytes_ = 0;
     bool     tok_embd_registered_  = false;
     void*    d_tok_embd_mapped_    = nullptr; // GPU zero-copy mapped pointer to tok_embd_ptr_
-    uint8_t* cold_experts_ram_ = nullptr; // full canonical RAM mirror of ALL experts (~16.25 GiB, page-locked via cudaHostRegisterPortable)
+    uint8_t* cold_experts_ram_ = nullptr; // RAM mirror of cold experts (16.25 GiB 4-bit OR ~9.7 GiB P1 Q3_K excluding Tier-A!)
     size_t   cold_experts_bytes_ = 0;
     size_t   cold_experts_alloc_bytes_ = 0;
     bool     cold_experts_registered_ = false;
+    bool     cold_q3k_active_ = false;               // P1: true when CPU cold experts use Planar Q3_K SOA + 4-bit NVMe pread promotions
+    int      experts_4bit_fd_ = -1;                  // P1: persistent O_RDONLY fd to 4-bit experts.q4e for lossless VRAM promotions
+    std::vector<ExpertLayerLayout> cold_expert_layouts_; // P1: per-layer layout matching cold_experts_ram_ (Q3_K or original 4-bit)
+    uint8_t* h_pin_adapt_stage_[8]{};                // P1: 8-slot pinned staging ring for 4-bit NVMe->VRAM ADAPT_FETCH promotions
 
     // GPU weights
     uint8_t* dense_vram_ = nullptr;       // ~2.0 GiB
+    uint8_t* xlayer_router_q8_vram_ = nullptr; // P0: optional 20.75 MiB Q8_0 shadow router pool (allocated only if Q4E_XLAYER_PF=1)
     uint8_t* hot_experts_vram_ = nullptr; // ~3.5-3.9 GiB read-only VRAM cache (Tier A + borrowable Tier B)
     size_t   hot_experts_bytes_ = 0;
     uint8_t* borrow_pool_vram_  = nullptr; // contiguous Tier B tail inside hot_experts_vram_ (for M=2048 prefill!)
@@ -592,6 +601,7 @@ private:
                       int32_t* out_greedy_id = nullptr, float* out_greedy_prob = nullptr,
                       TopKLogitPair* out_topk32 = nullptr);
     void rollback_recurrent_to_ckpt(int ckpt_idx);
+    bool xlayer_pf_runtime_ = true;
 };
 
 } // namespace q4e

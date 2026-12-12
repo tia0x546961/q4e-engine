@@ -66,28 +66,6 @@ PackedTensorDesc read_tensor_desc(std::istream& is) {
     return d;
 }
 
-ExpertLayerLayout compute_expert_layout(DType gu_dt, DType d_dt, uint32_t n_embd, uint32_t n_ff_exp) {
-    ExpertLayerLayout L{};
-    L.gu_dtype = gu_dt;
-    L.d_dtype = d_dt;
-
-    uint64_t gu_nb = n_embd / 256;
-    uint64_t d_nb  = n_ff_exp / 256;
-
-    uint64_t gu_qs_bytes   = (uint64_t)(2 * n_ff_exp) * gu_nb * soa_qs_bytes_per_block(gu_dt);
-    uint64_t gu_meta_bytes = (uint64_t)(2 * n_ff_exp) * gu_nb * soa_meta_bytes_per_block(gu_dt);
-    uint64_t d_qs_bytes    = (uint64_t)n_embd * d_nb * soa_qs_bytes_per_block(d_dt);
-    uint64_t d_meta_bytes  = (uint64_t)n_embd * d_nb * soa_meta_bytes_per_block(d_dt);
-
-    uint64_t off = 0;
-    L.gu_qs_off = off; off = align_up(off + gu_qs_bytes);
-    L.gu_meta_off = off; off = align_up(off + gu_meta_bytes);
-    L.d_qs_off = off; off = align_up(off + d_qs_bytes);
-    L.d_meta_off = off; off = align_up(off + d_meta_bytes);
-    L.expert_stride = off;
-    return L;
-}
-
 void pwrite_exact(int fd, const void* buf, size_t nbytes, uint64_t offset) {
     const uint8_t* p = static_cast<const uint8_t*>(buf);
     size_t rem = nbytes;
@@ -179,6 +157,28 @@ void pack_experts_for_layer(
 }
 
 } // namespace
+
+ExpertLayerLayout compute_expert_layout(DType gu_dt, DType d_dt, uint32_t n_embd, uint32_t n_ff_exp) {
+    ExpertLayerLayout L{};
+    L.gu_dtype = gu_dt;
+    L.d_dtype = d_dt;
+
+    uint64_t gu_nb = n_embd / 256;
+    uint64_t d_nb  = n_ff_exp / 256;
+
+    uint64_t gu_qs_bytes   = (uint64_t)(2 * n_ff_exp) * gu_nb * soa_qs_bytes_per_block(gu_dt);
+    uint64_t gu_meta_bytes = (uint64_t)(2 * n_ff_exp) * gu_nb * soa_meta_bytes_per_block(gu_dt);
+    uint64_t d_qs_bytes    = (uint64_t)n_embd * d_nb * soa_qs_bytes_per_block(d_dt);
+    uint64_t d_meta_bytes  = (uint64_t)n_embd * d_nb * soa_meta_bytes_per_block(d_dt);
+
+    uint64_t off = 0;
+    L.gu_qs_off = off; off = align_up(off + gu_qs_bytes);
+    L.gu_meta_off = off; off = align_up(off + gu_meta_bytes);
+    L.d_qs_off = off; off = align_up(off + d_qs_bytes);
+    L.d_meta_off = off; off = align_up(off + d_meta_bytes);
+    L.expert_stride = off;
+    return L;
+}
 
 const PackedTensorDesc& PackIndex::dense(const std::string& name) const {
     auto it = dense_map.find(name);

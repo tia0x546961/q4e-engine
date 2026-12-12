@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -39,6 +40,7 @@ inline const char* dtype_name(DType dt) {
         case DType::NVFP4:  return "NVFP4";
         case DType::Q4_0:   return "Q4_0";
         case DType::Q8_0:   return "Q8_0";
+        case DType::Q3_K:   return "Q3_K";
         case DType::Q4_K:   return "Q4_K";
         case DType::Q5_K:   return "Q5_K";
         case DType::Q6_K:   return "Q6_K";
@@ -125,6 +127,37 @@ inline uint16_t fp32_to_bf16(float f) {
     return (uint16_t)(bits >> 16);
 }
 
+inline uint16_t fp32_to_fp16(float f) {
+#if defined(__F16C__) && !defined(__CUDA_ARCH__)
+    __m128 vf = _mm_set_ss(f);
+    __m128i vh = _mm_cvtps_ph(vf, _MM_FROUND_TO_NEAREST_INT);
+    return (uint16_t)_mm_extract_epi16(vh, 0);
+#else
+    uint32_t bits;
+    std::memcpy(&bits, &f, 4);
+    uint32_t sign = (bits >> 16) & 0x8000u;
+    int32_t  exp  = (int32_t)((bits >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = bits & 0x007FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return (uint16_t)sign;
+        mant |= 0x00800000u;
+        uint32_t shift = (uint32_t)(14 - exp);
+        uint32_t half_bit = 1u << (shift - 1);
+        uint32_t m16 = (mant + half_bit - 1 + ((mant >> shift) & 1u)) >> shift;
+        return (uint16_t)(sign | m16);
+    } else if (exp >= 31) {
+        return (uint16_t)(sign | 0x7C00u);
+    }
+    uint32_t m16 = (mant + 0x00000FFFu + ((mant >> 13) & 1u)) >> 13;
+    if (m16 >= 0x0400u) {
+        m16 = 0;
+        exp++;
+        if (exp >= 31) return (uint16_t)(sign | 0x7C00u);
+    }
+    return (uint16_t)(sign | ((uint32_t)exp << 10) | m16);
+#endif
+}
+
 // Exact GGML IQ4_NL lookup table
 alignas(64) inline constexpr int8_t KVALUES_IQ4NL[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
@@ -184,6 +217,29 @@ struct BlockQ6_K {
 static_assert(sizeof(BlockQ6_K) == 210);
 #pragma pack(pop)
 
+inline size_t quantize_row_q8_0(const float* src, void* dst, int64_t k) {
+    auto* out = static_cast<BlockQ8_0*>(dst);
+    int64_t nb = k / 32;
+    for (int64_t b = 0; b < nb; ++b) {
+        const float* w = src + b * 32;
+        float amax = 0.0f;
+        for (int j = 0; j < 32; ++j) {
+            float a = std::fabs(w[j]);
+            if (a > amax) amax = a;
+        }
+        float d = amax / 127.0f;
+        float id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        out[b].d = fp32_to_fp16(d);
+        for (int j = 0; j < 32; ++j) {
+            int q = (int)std::lrintf(w[j] * id);
+            if (q < -127) q = -127;
+            if (q >  127) q =  127;
+            out[b].qs[j] = (int8_t)q;
+        }
+    }
+    return (size_t)nb * sizeof(BlockQ8_0);
+}
+
 // Blackwell sm_120a Native NVFP4 256-weight superblock (16 sub-blocks x 16 weights = 148 B = 4.625 bpw, 4-byte aligned!)
 // W[16*g + j] = d * UE4M3(scales[g]) * E2M1(nibble), low nibble = even idx, high nibble = odd idx.
 struct alignas(4) BlockNVFP4 {
@@ -239,62 +295,90 @@ inline uint8_t fp32_to_e2m1_nibble(float x, float inv_scale) {
     return (mag == 0u) ? 0u : (uint8_t)(sign | mag);
 }
 
-// MSE-optimal NVFP4 row quantizer (searches discrete UE4M3 codes around absmax/6 per 16-weight sub-block!)
+// 2D Joint MSE-optimal NVFP4 row quantizer: searches outer FP32 superblock scale multipliers
+// x inner discrete UE4M3 sub-block codes around absmax/6 per 16-weight sub-block!
 inline size_t quantize_row_nvfp4(const float* src, void* dst, int64_t k) {
+    static constexpr float D_MULTS[5] = {0.90f, 0.94f, 0.97f, 1.00f, 1.03f};
     auto* out = static_cast<BlockNVFP4*>(dst);
     int64_t nb = k / 256;
     for (int64_t b = 0; b < nb; ++b) {
         const float* w256 = src + b * 256;
         float amax256 = 0.0f;
-        for (int i = 0; i < 256; ++i) {
-            float a = std::fabs(w256[i]);
-            if (a > amax256) amax256 = a;
+        float sub_amax[16];
+        for (int g = 0; g < 16; ++g) {
+            float sm = 0.0f;
+            const float* ws = w256 + g * 16;
+            for (int j = 0; j < 16; ++j) {
+                float a = std::fabs(ws[j]);
+                if (a > sm) sm = a;
+            }
+            sub_amax[g] = sm;
+            if (sm > amax256) amax256 = sm;
         }
         if (!(amax256 > 0.0f)) {
             std::memset(&out[b], 0, sizeof(BlockNVFP4));
             continue;
         }
-        float d = amax256 * (1.0f / (6.0f * 448.0f));
-        out[b].d = d;
-        float inv_d = 1.0f / d;
+        const float base_d = amax256 * (1.0f / (6.0f * 448.0f));
+        float   best_blk_d   = base_d;
+        float   best_blk_sse = 1e38f;
+        uint8_t best_scales[16]{};
 
-        for (int g = 0; g < 16; ++g) {
-            const float* ws = w256 + g * 16;
-            float sub_max = 0.0f;
-            for (int j = 0; j < 16; ++j) {
-                float a = std::fabs(ws[j]);
-                if (a > sub_max) sub_max = a;
+        for (int mi = 0; mi < 5; ++mi) {
+            const float d = base_d * D_MULTS[mi];
+            const float inv_d = 1.0f / d;
+            float blk_sse = 0.0f;
+            uint8_t cand_scales[16];
+
+            for (int g = 0; g < 16; ++g) {
+                const float sub_max = sub_amax[g];
+                if (!(sub_max > 0.0f)) {
+                    cand_scales[g] = 0u;
+                    continue;
+                }
+                const float* ws = w256 + g * 16;
+                int c0 = (int)fp32_to_ue4m3_code((sub_max * inv_d) * (1.0f / 6.0f));
+                int c_lo = (c0 > 7) ? (c0 - 6) : 1;
+                int c_hi = (c0 + 4 < 0x7E) ? (c0 + 4) : 0x7E;
+                uint8_t best_c = (uint8_t)c0;
+                float best_sse = 1e38f;
+                for (int c = c_lo; c <= c_hi; ++c) {
+                    const float sc = d * ue4m3_to_fp32((uint8_t)c);
+                    const float inv_sc = 1.0f / sc;
+                    float sse = 0.0f;
+                    for (int j = 0; j < 16; ++j) {
+                        const float wj = ws[j];
+                        const uint8_t nib = fp32_to_e2m1_nibble(wj, inv_sc);
+                        const float err = wj - sc * KVALUES_E2M1[nib];
+                        sse += err * err;
+                    }
+                    if (sse < best_sse) {
+                        best_sse = sse;
+                        best_c = (uint8_t)c;
+                    }
+                }
+                cand_scales[g] = best_c;
+                blk_sse += best_sse;
             }
-            if (!(sub_max > 0.0f)) {
-                out[b].scales[g] = 0u;
+            if (blk_sse < best_blk_sse) {
+                best_blk_sse = blk_sse;
+                best_blk_d   = d;
+                std::memcpy(best_scales, cand_scales, 16);
+            }
+        }
+
+        out[b].d = best_blk_d;
+        std::memcpy(out[b].scales, best_scales, 16);
+        for (int g = 0; g < 16; ++g) {
+            if (best_scales[g] == 0u) {
                 std::memset(out[b].qs + g * 8, 0, 8);
                 continue;
             }
-            int c0 = (int)fp32_to_ue4m3_code((sub_max * inv_d) * (1.0f / 6.0f));
-            int c_lo = (c0 > 7) ? (c0 - 6) : 1;
-            int c_hi = (c0 + 3 < 0x7E) ? (c0 + 3) : 0x7E;
-            uint8_t best_c = (uint8_t)c0;
-            float best_sse = 1e38f;
-            for (int c = c_lo; c <= c_hi; ++c) {
-                float sc = d * ue4m3_to_fp32((uint8_t)c);
-                float inv_sc = 1.0f / sc;
-                float sse = 0.0f;
-                for (int j = 0; j < 16; ++j) {
-                    float wj = ws[j];
-                    uint8_t nib = fp32_to_e2m1_nibble(wj, inv_sc);
-                    float err = wj - sc * KVALUES_E2M1[nib];
-                    sse += err * err;
-                }
-                if (sse < best_sse) {
-                    best_sse = sse;
-                    best_c = (uint8_t)c;
-                }
-            }
-            out[b].scales[g] = best_c;
-            float inv_best = 1.0f / (d * ue4m3_to_fp32(best_c));
+            const float* ws = w256 + g * 16;
+            const float inv_best = 1.0f / (best_blk_d * ue4m3_to_fp32(best_scales[g]));
             for (int j = 0; j < 8; ++j) {
-                uint8_t lo = fp32_to_e2m1_nibble(ws[2 * j + 0], inv_best);
-                uint8_t hi = fp32_to_e2m1_nibble(ws[2 * j + 1], inv_best);
+                const uint8_t lo = fp32_to_e2m1_nibble(ws[2 * j + 0], inv_best);
+                const uint8_t hi = fp32_to_e2m1_nibble(ws[2 * j + 1], inv_best);
                 out[b].qs[g * 8 + j] = (uint8_t)(lo | (hi << 4));
             }
         }
@@ -341,6 +425,15 @@ struct MetaQ5_K {
     uint8_t  qh[32];
 };
 static_assert(sizeof(MetaQ5_K) == 48);
+
+// P1 Pre-Unpacked Planar Q3_K SOA metadata header (20 bytes/superblock, 4-byte aligned):
+// Pre-expands FP32 superblock scale `d` + 16 signed int8 sub-block scales ([-32 .. +31]),
+// paired with 96-byte planar qs ([qs_lo(64B), qh_masks(4 x uint64_t = 32B)]) for 1-cycle __mmask64 AVX-512 VNNI!
+struct alignas(4) MetaQ3_K {
+    float  d;
+    int8_t scales[16];
+};
+static_assert(sizeof(MetaQ3_K) == 20);
 
 inline void get_scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
     if (j < 4) {
@@ -505,6 +598,7 @@ inline void dequant_row(DType dt, const void* src, float* dst, size_t k) {
 // SOA metadata size per 256-elem superblock for MoE expert repacking
 inline size_t soa_meta_bytes_per_block(DType dt) {
     switch (dt) {
+        case DType::Q3_K:   return sizeof(MetaQ3_K);   // 20
         case DType::IQ4_XS: return sizeof(MetaIQ4_XS); // 8
         case DType::Q4_K:   return sizeof(MetaQ4_K);   // 16
         case DType::Q5_K:   return sizeof(MetaQ5_K);   // 48
@@ -514,6 +608,8 @@ inline size_t soa_meta_bytes_per_block(DType dt) {
 
 inline size_t soa_qs_bytes_per_block(DType dt) {
     switch (dt) {
+        case DType::Q3_K:
+            return 96;
         case DType::IQ4_XS:
         case DType::Q4_K:
         case DType::Q5_K:
@@ -618,6 +714,180 @@ inline void dequant_row_soa(DType dt, const uint8_t* qs_src, const uint8_t* meta
                     y[l + 32] = d2 * ((ql[l] >> 4)   + ((qh[l] & u2) ? 16 : 0)) - m2;
                 }
                 ql += 32; y += 64; is += 2; u1 <<= 2; u2 <<= 2;
+            }
+        }
+    } else if (dt == DType::Q3_K) {
+        const auto* meta_q3 = reinterpret_cast<const MetaQ3_K*>(meta_src);
+        for (size_t b = 0; b < nb; ++b) {
+            float d = meta_q3[b].d;
+            const uint8_t* qs_lo = qs_src + b * 96;
+            const uint64_t* km   = reinterpret_cast<const uint64_t*>(qs_lo + 64);
+            float* out = dst + b * 256;
+            for (int quad = 0; quad < 4; ++quad) {
+                const int shift = quad * 2;
+                const uint64_t mask64 = km[quad];
+                for (int j = 0; j < 64; ++j) {
+                    int elem = quad * 64 + j;
+                    int s_idx = elem >> 4;
+                    float step = d * (float)meta_q3[b].scales[s_idx];
+                    int q_lo = (qs_lo[j] >> shift) & 3;
+                    int q_hi = ((mask64 >> j) & 1ULL) ? 4 : 0;
+                    int q = q_lo | q_hi;
+                    out[elem] = (float)(q - 4) * step;
+                }
+            }
+        }
+    }
+}
+
+// P1 Pre-Unpacked Planar Q3_K SOA Quantizer: FULL int8 scale dynamic range [-127 .. +127]!
+// Note: MetaQ3_K stores full int8_t scales[16] (not GGML's 6-bit [-32..+31]), AND leverages
+// negative scale (-sc) to flip the asymmetric 3-bit grid {q - 4} in [-4..+3] into {-3..+4}
+// whenever a 16-elem subblock's dominant outlier is positive! Cuts RelRMSE from 18.3% -> ~13.9%!
+inline void quantize_row_q3_k_planar_soa(const float* src, uint8_t* qs_dst, MetaQ3_K* meta_dst, int64_t k) {
+    static constexpr float D_MULTS[3] = {0.92f, 0.97f, 1.02f};
+    const int64_t nb = k / 256;
+    for (int64_t b = 0; b < nb; ++b) {
+        const float* w = src + b * 256;
+        float req_step_max = 0.0f;
+        float sub_min[16], sub_max_v[16], sub_abs[16];
+        for (int s = 0; s < 16; ++s) {
+            float mn = 0.0f, mx = 0.0f;
+            const float* ws = w + s * 16;
+            for (int j = 0; j < 16; ++j) {
+                float v = ws[j];
+                if (v < mn) mn = v;
+                if (v > mx) mx = v;
+            }
+            sub_min[s]   = mn;
+            sub_max_v[s] = mx;
+            float sa = std::max(-mn, mx);
+            sub_abs[s]   = sa;
+            // With sign-flipping scale in [-127..+127], the larger side always maps to magnitude 4!
+            float req_step = std::max(sa * 0.25f, std::min(-mn, mx) * (1.0f / 3.0f));
+            if (req_step > req_step_max) req_step_max = req_step;
+        }
+        if (!(req_step_max > 0.0f)) {
+            meta_dst[b].d = 0.0f;
+            std::memset(meta_dst[b].scales, 0, 16);
+            std::memset(qs_dst + b * 96, 0, 96);
+            continue;
+        }
+
+        const float base_d = req_step_max / 127.0f;
+        float  best_d = base_d;
+        float  best_blk_sse = 1e38f;
+        int8_t best_scales[16]{};
+
+        for (int mi = 0; mi < 3; ++mi) {
+            const float d = base_d * D_MULTS[mi];
+            const float inv_d = 1.0f / d;
+            float blk_sse = 0.0f;
+            int8_t cand_scales[16];
+
+            for (int s = 0; s < 16; ++s) {
+                if (!(sub_abs[s] > 0.0f)) {
+                    cand_scales[s] = 0;
+                    continue;
+                }
+                const float* ws = w + s * 16;
+                int best_sc = 1;
+                float best_sse = 1e38f;
+
+                // Evaluate BOTH signs: +sc covers [-4*step .. +3*step], -sc covers [-3*step .. +4*step]!
+                for (int sgn = -1; sgn <= 1; sgn += 2) {
+                    float req = (sgn > 0)
+                        ? std::max(-sub_min[s] * 0.25f, sub_max_v[s] * (1.0f / 3.0f))
+                        : std::max(sub_max_v[s] * 0.25f, -sub_min[s] * (1.0f / 3.0f));
+                    int sc0 = std::clamp((int)std::lrintf(req * inv_d), 1, 127);
+                    int sc_lo = std::max(1,   sc0 - 6);
+                    int sc_hi = std::min(127, sc0 + 4);
+                    for (int mag = sc_lo; mag <= sc_hi; ++mag) {
+                        int sc = sgn * mag;
+                        float step = d * (float)sc;
+                        float inv_step = 1.0f / step;
+                        float sse = 0.0f;
+                        for (int j = 0; j < 16; ++j) {
+                            int q = (int)std::lrintf(ws[j] * inv_step) + 4;
+                            if (q < 0) q = 0;
+                            if (q > 7) q = 7;
+                            float err = ws[j] - (float)(q - 4) * step;
+                            sse += err * err;
+                        }
+                        if (sse < best_sse) {
+                            best_sse = sse;
+                            best_sc  = sc;
+                        }
+                    }
+                }
+                cand_scales[s] = (int8_t)best_sc;
+                blk_sse += best_sse;
+            }
+            if (blk_sse < best_blk_sse) {
+                best_blk_sse = blk_sse;
+                best_d = d;
+                std::memcpy(best_scales, cand_scales, 16);
+            }
+        }
+
+        meta_dst[b].d = best_d;
+        std::memcpy(meta_dst[b].scales, best_scales, 16);
+
+        uint8_t* q_out = qs_dst + b * 96;
+        uint8_t* qs_lo = q_out;
+        uint64_t* km   = reinterpret_cast<uint64_t*>(q_out + 64);
+        std::memset(q_out, 0, 96);
+
+        uint8_t q_sym[256];
+        for (int s = 0; s < 16; ++s) {
+            int sc = (int)best_scales[s];
+            if (sc == 0) {
+                std::memset(q_sym + s * 16, 4, 16);
+                continue;
+            }
+            float inv_step = 1.0f / (best_d * (float)sc);
+            const float* ws = w + s * 16;
+            for (int j = 0; j < 16; ++j) {
+                int q = (int)std::lrintf(ws[j] * inv_step) + 4;
+                if (q < 0) q = 0;
+                if (q > 7) q = 7;
+                q_sym[s * 16 + j] = (uint8_t)q;
+            }
+        }
+
+        for (int quad = 0; quad < 4; ++quad) {
+            uint64_t mask64 = 0;
+            const int shift = quad * 2;
+            for (int j = 0; j < 64; ++j) {
+                uint8_t q = q_sym[quad * 64 + j];
+                qs_lo[j] |= (uint8_t)((q & 3u) << shift);
+                if ((q & 4u) != 0) {
+                    mask64 |= (1ULL << j);
+                }
+            }
+            km[quad] = mask64;
+        }
+    }
+}
+
+inline void dequant_row_q3_k_soa(const uint8_t* qs_src, const MetaQ3_K* meta_src, float* dst, size_t k) {
+    size_t nb = k / 256;
+    for (size_t b = 0; b < nb; ++b) {
+        float d = meta_src[b].d;
+        const uint8_t* qs_lo = qs_src + b * 96;
+        const uint64_t* km   = reinterpret_cast<const uint64_t*>(qs_lo + 64);
+        float* out = dst + b * 256;
+        for (int quad = 0; quad < 4; ++quad) {
+            const int shift = quad * 2;
+            const uint64_t mask64 = km[quad];
+            for (int j = 0; j < 64; ++j) {
+                int elem = quad * 64 + j;
+                int s_idx = elem >> 4;
+                float step = d * (float)meta_src[b].scales[s_idx];
+                int q_lo = (qs_lo[j] >> shift) & 3;
+                int q_hi = ((mask64 >> j) & 1ULL) ? 4 : 0;
+                int q = q_lo | q_hi;
+                out[elem] = (float)(q - 4) * step;
             }
         }
     }

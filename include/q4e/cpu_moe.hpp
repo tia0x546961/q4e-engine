@@ -15,12 +15,13 @@ namespace q4e {
 // Matches the exact 32-element sub-block granularity of IQ4_XS, Q4_K, and Q5_K!
 // Eliminates SwiGLU outlier dynamic-range collapse across 40 MoE layers with zero DDR5 overhead.
 struct alignas(64) BlockQ8_32 {
-    int8_t  qs[256];      // offset 0: linear order (for Q5_K)
+    int8_t  qs[256];      // offset 0: linear order (for Q3_K & Q5_K!)
     int8_t  qs_iq4[256];  // offset 256: pre-shuffled [h0_lo(64B), h0_hi(64B), h1_lo(64B), h1_hi(64B)] for IQ4_XS!
     int8_t  qs_q4k[256];  // offset 512: pre-shuffled [h0_lo(64B), h0_hi(64B), h1_lo(64B), h1_hi(64B)] for Q4_K!
     float   d[8];         // independent FP32 scale for each 32-elem sub-block
     float   bsum_d[8];    // precomputed bsum32[sb] * d[sb] for Q4_K/Q5_K min term
     int32_t bsum128[8];   // precomputed bsum32[sb] << 7 for IQ4_XS +128 offset correction
+    int32_t bsum16_x4[16];// precomputed (sum of each 16-elem int8 chunk) * 4 for 1-cycle Q3_K -4 offset correction!
     int16_t bsum32[8];    // raw sum of each 32-elem sub-block's int8 qs
     int16_t pad_[8];
 };
@@ -28,10 +29,14 @@ struct alignas(64) BlockQ8_32 {
 void quantize_row_q8_32(const float* x, BlockQ8_32* y, int k);
 
 // Direct single-row and fused dual-row AVX-512 VNNI dot products on SOA-packed weights
+float vec_dot_q3_k_soa_avx512(const uint8_t* qs, const MetaQ3_K* meta, const BlockQ8_32* x, int k);
 float vec_dot_iq4_xs_soa_avx512(const uint8_t* qs, const MetaIQ4_XS* meta, const BlockQ8_32* x, int k);
 float vec_dot_q4_k_soa_avx512(const uint8_t* qs, const MetaQ4_K* meta, const BlockQ8_32* x, int k);
 float vec_dot_q5_k_soa_avx512(const uint8_t* qs, const MetaQ5_K* meta, const BlockQ8_32* x, int k);
 
+void vec_dot_q3_k_pair_avx512(const uint8_t* qs0, const MetaQ3_K* meta0,
+                              const uint8_t* qs1, const MetaQ3_K* meta1,
+                              const BlockQ8_32* x, int k, float& out0, float& out1);
 void vec_dot_iq4_xs_pair_avx512(const uint8_t* qs0, const MetaIQ4_XS* meta0,
                                 const uint8_t* qs1, const MetaIQ4_XS* meta1,
                                 const BlockQ8_32* x, int k, float& out0, float& out1);
@@ -94,11 +99,17 @@ public:
                                         uint16_t* y_out_f16);
     void wait_experts_batch_async();
 
-    // P0: preemptible shared-L3 prefetch of predicted cold-expert blobs.
-    // Workers (threads 1..n-1) stream the blobs into the 16 MiB shared L3 while the
-    // caller spins on the GPU mailbox. finish_l3_prefetch() aborts within ~0.5 us.
-    struct PfBlob { const uint8_t* ptr; size_t bytes; };
-    void start_l3_prefetch(const PfBlob* blobs, int n_blobs);
+    // P0: preemptible shared-L3/L2 prefetch of predicted cold-expert blobs.
+    // Workers (threads 1..n-1) + caller (thread 0) stream the EXACT sub-shards that
+    // exec_gate_up_shard / exec_down_shard will later read on the SAME core, while directly
+    // polling `abort_gpu_seq` vs `target_seq` every 4 KiB (~0.15 us preemption!).
+    struct PfBlob {
+        const uint8_t*           ptr;
+        const ExpertLayerLayout* layout;
+    };
+    void start_l3_prefetch(const PfBlob* blobs, int n_blobs,
+                           const uint32_t* abort_gpu_seq, uint32_t target_seq);
+    void run_caller_prefetch_shard();
     void finish_l3_prefetch();
     uint64_t pf_bytes_fetched() const { return pf_bytes_fetched_.load(std::memory_order_relaxed); }
     uint64_t pf_aborts() const { return pf_aborts_.load(std::memory_order_relaxed); }
@@ -149,9 +160,11 @@ private:
     bool async_active_ = false;
 
     static constexpr int PF_MAX_BLOBS = 5;
-    const uint8_t* pf_ptr_[PF_MAX_BLOBS] = {};
-    size_t         pf_bytes_[PF_MAX_BLOBS] = {};
-    int            pf_n_blobs_ = 0;
+    const uint8_t*           pf_ptr_[PF_MAX_BLOBS] = {};
+    const ExpertLayerLayout* pf_layout_[PF_MAX_BLOBS] = {};
+    int                      pf_n_blobs_ = 0;
+    const uint32_t*          pf_gpu_seq_ptr_ = nullptr;
+    uint32_t                 pf_target_seq_  = 0;
     alignas(64) std::atomic<uint32_t> pf_abort_{0};
     alignas(64) std::atomic<int>      pf_remaining_{0};
     alignas(64) std::atomic<uint64_t> pf_bytes_fetched_{0};

@@ -130,6 +130,8 @@ struct PackIndex {
 // Offline lossless GGUF -> .q4e packer
 void pack_gguf_to_q4e(const std::string& gguf_path, const std::string& out_dir, int n_threads = 8);
 
+ExpertLayerLayout compute_expert_layout(DType gu_dt, DType d_dt, uint32_t n_embd, uint32_t n_ff_exp);
+
 // Fast loader of pack index (< 5 ms)
 PackIndex load_pack_index(const std::string& pack_dir);
 
