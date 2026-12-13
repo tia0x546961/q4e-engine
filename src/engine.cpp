@@ -4786,8 +4786,10 @@ std::vector<int32_t> Qwen4Engine::generate(const std::vector<int32_t>& prompt_to
         const int env_max_b = (mb_env && *mb_env)
             ? std::clamp(std::atoi(mb_env), 2, MAX_DFLASH_B)
             : (use_cost_sched ? 5 : 4);
+        const char* ar_env = std::getenv("Q4E_DFLASH_ALLOW_AR");
+        const bool allow_ar = (ar_env && *ar_env) ? (std::atoi(ar_env) != 0) : false;
         const int max_b  = opts_.dflash_adaptive ? std::clamp(std::max(opts_.dflash_block, env_max_b), 2, MAX_DFLASH_B) : B_init;
-        const int min_b  = use_cost_sched ? 2 : 3;
+        const int min_b  = (use_cost_sched && allow_ar) ? 2 : 3;
         int cur_B        = B_init;
         int win_prop[10] = {};
         int win_acc[10]  = {};
@@ -5190,14 +5192,17 @@ std::vector<int32_t> Qwen4Engine::generate(const std::vector<int32_t>& prompt_to
                         } else if (cur_B == 3) {
                             const bool tps_worse = (ema_cnt[3] >= 3 && ema_cnt[2] >= 2 &&
                                                     ema_tps[3] < ema_tps[2] * 0.96f && acc_rate < 0.58f);
-                            if (acc_rate < 0.42f || tps_worse) {
+                            if (min_b <= 2 && (acc_rate < 0.42f || tps_worse)) {
                                 next_B = 2;
+                            } else if (!allow_ar && sp.temperature >= 0.6f && win_cnt >= 6 && acc_rate < 0.25f &&
+                                       (ema_cnt[1] == 0 || ema_tps[1] >= ema_tps[3] * 0.98f)) {
+                                ar_fallback_rem = 12;
                             } else if (max_b >= 4 && win_cnt >= 7 && acc_rate > 0.72f && avg_acc >= 1.35f) {
                                 next_B = 4;
                                 ema_cnt[4] = 0;
                             }
                         } else if (cur_B == 2) {
-                            if (win_cnt >= 6 && acc_rate < 0.30f &&
+                            if (allow_ar && win_cnt >= 6 && acc_rate < 0.30f &&
                                 (ema_cnt[1] == 0 || ema_tps[1] >= ema_tps[2] * 0.98f)) {
                                 ar_fallback_rem = 12;
                             } else if (max_b >= 3 && win_cnt >= 6 && acc_rate > 0.60f) {
@@ -5206,8 +5211,8 @@ std::vector<int32_t> Qwen4Engine::generate(const std::vector<int32_t>& prompt_to
                             }
                         }
 
+                        next_B = std::clamp(next_B, min_b, max_b);
                         if (ar_fallback_rem == 0 && next_B != cur_B) {
-                            next_B = std::clamp(next_B, min_b, max_b);
                             if (start_probe && next_B > cur_B) {
                                 probe_from_B  = cur_B;
                                 probe_ref_tps = ema_tps[cur_B];

@@ -18,7 +18,7 @@ source "${ENGINE_DIR}/scripts/env.sh"
 #   - Q4E_VRAM_KV=65536 (DEFAULT: zero PCIe KV spill up to 64K + FP16 prefill borrow; override e.g. 32768 or 98304)
 #   - Q4E_VRAM_RESERVE_MB=240 (DEFAULT: 240 MiB safety reserve -> reclaims ~200 MiB = +126 hot slots vs legacy 440 MiB; keeps >=220 MiB floor)
 #   - Q4E_CKPT_SLOTS=3 (DEFAULT when B_init<=4 & max_b<=5: instant rollback for acc=0..2, saves 34.7 MB = +21 hot slots; override 4 for legacy)
-#   - Q4E_DFLASH_COST_SCHED=1 (DEFAULT: throughput-driven adaptive B=2..5 + M=1 AR fallback on acc<0.30; 0 = legacy acceptance-only B=3..4)
+#   - Q4E_DFLASH_COST_SCHED=1 (DEFAULT: throughput-driven adaptive B=3..5; opt-in Q4E_DFLASH_ALLOW_AR=1 enables B=2 & M=1 AR fallback; 0 = legacy B=3..4)
 #   - Q4E_DFLASH_MAX_B=5 (DEFAULT when cost sched on: unlocks B=5 probing with cold-cliff hysteresis)
 #   - Q4E_CRIT_HOT=1 (DEFAULT: HybriMoE per-layer CPU critical-path-aware hot cache promotion/rebalance; 0 = legacy uniform)
 #   - Q4E_PCIE_MIN_M=7 (DEFAULT: PCIe-share cold peeling min batch M; override 3 or 4 for A/B)
