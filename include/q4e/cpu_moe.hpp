@@ -159,7 +159,7 @@ private:
     uint16_t* cur_y_out_f16_ = nullptr;
     bool async_active_ = false;
 
-    static constexpr int PF_MAX_BLOBS = 5;
+    static constexpr int PF_MAX_BLOBS = 6;
     const uint8_t*           pf_ptr_[PF_MAX_BLOBS] = {};
     const ExpertLayerLayout* pf_layout_[PF_MAX_BLOBS] = {};
     int                      pf_n_blobs_ = 0;

@@ -227,6 +227,7 @@ void Qwen4Engine::unload() {
         experts_4bit_fd_ = -1;
     }
     cold_q3k_active_ = false;
+    tier_a_dedup_ = false;
     cold_expert_layouts_.clear();
 
     for (int i = 0; i < 4; ++i) {
@@ -670,6 +671,7 @@ void Qwen4Engine::load_experts_exclusive() {
     if (experts_4bit_fd_ < 0) throw std::runtime_error("Cannot open experts.q4e");
 
     cold_q3k_active_ = false;
+    tier_a_dedup_ = false;
     cold_expert_layouts_.resize(cfg.n_layers);
     size_t expected_q3k_bytes = 0;
     for (uint32_t l = 0; l < cfg.n_layers; ++l) {
@@ -790,7 +792,7 @@ void Qwen4Engine::load_experts_exclusive() {
     }
 
     // 4. Split each layer's slots into Tier A (permanent resident) and Tier B (contiguous borrowable tail for M=4096 prefill!)
-    const int init_kv_cap = std::min(opts_.max_ctx, 32768);
+    const int init_kv_cap = std::min(opts_.max_ctx, 65536);
     const size_t pf4096_need = compute_prefill_arena_bytes(M_PF_MAX, init_kv_cap) + 8ULL * 1024 * 1024;
     const size_t tier_b_target = (used_vram >= pf4096_need + 400ULL * 1024 * 1024) ? pf4096_need :
                                  (used_vram >= 512ULL * 1024 * 1024) ? (used_vram / 3) : 0;
@@ -917,77 +919,187 @@ void Qwen4Engine::load_experts_exclusive() {
                compact_q3k_bytes / (1024.0 * 1024.0 * 1024.0),
                (total_4bit_bytes - compact_q3k_bytes) / (1024.0 * 1024.0 * 1024.0));
     } else {
-        // Legacy Full 16.25 GiB 4-bit Canonical RAM Mirror
-        std::vector<size_t> layer_ram_off(cfg.n_layers, 0);
-        size_t total_ram_bytes = 0;
-        for (uint32_t l = 0; l < cfg.n_layers; ++l) {
-            layer_ram_off[l] = total_ram_bytes;
-            total_ram_bytes += (size_t)cfg.n_expert * (size_t)idx_.expert_layers[l].expert_stride;
-        }
-        cold_experts_bytes_ = total_ram_bytes;
-        size_t alloc_sz = align_up(total_ram_bytes, 4096ULL);
-        void* p = ::mmap(nullptr, alloc_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (p == MAP_FAILED) throw std::runtime_error("mmap failed for full RAM expert mirror");
-        cold_experts_ram_ = static_cast<uint8_t*>(p);
-        cold_experts_alloc_bytes_ = alloc_sz;
+        const char* full_ram_env = std::getenv("Q4E_FULL_RAM_MIRROR");
+        const bool force_full_ram = (full_ram_env && std::atoi(full_ram_env) != 0);
 
-        for (uint32_t l = 0; l < cfg.n_layers; ++l) {
-            const auto& L = idx_.expert_layers[l];
-            size_t sz = (size_t)L.expert_stride;
-            size_t lbytes = (size_t)cfg.n_expert * sz;
-            pread_exact(experts_4bit_fd_, cold_experts_ram_ + layer_ram_off[l], lbytes, L.layer_offset);
-            for (uint32_t e = 0; e < cfg.n_expert; ++e) {
-                size_t gid = (size_t)l * cfg.n_expert + e;
-                residency_[gid].ram_ptr = cold_experts_ram_ + layer_ram_off[l] + (size_t)e * sz;
-            }
-        }
-        if (cold_experts_ram_ && cold_experts_alloc_bytes_ > 0) {
-            cudaError_t reg_err = cudaHostRegister(cold_experts_ram_, cold_experts_alloc_bytes_, cudaHostRegisterPortable);
-            if (reg_err == cudaSuccess) {
-                cold_experts_registered_ = true;
-            } else {
-                fprintf(stderr, "[q4e] WARN: cudaHostRegister(PORTABLE, %.2f GiB) failed: %s\n",
-                        cold_experts_alloc_bytes_ / (1024.0 * 1024.0 * 1024.0), cudaGetErrorString(reg_err));
-                (void)cudaGetLastError();
-            }
-        }
+        if (!force_full_ram) {
+            // Default Zero-Loss 4-bit Mode: Tier-A Deduplicated Pinned Cold RAM!
+            // Tier-A permanent VRAM experts are streamed straight from experts.q4e -> VRAM (ram_ptr=nullptr, 0 B DDR5).
+            // Only non-Tier-A (cold + evictable Tier-B) 4-bit experts are loaded into compact pinned DDR5 (~12.6 GiB,
+            // saving ~3.6 GiB DDR5 with 0.0000 KL loss while keeping cold_experts_registered_=true for 4-Wave TC prefill!).
+            tier_a_dedup_ = true;
 
-        for (uint32_t l = 0; l < cfg.n_layers; ++l) {
-            const auto& L = idx_.expert_layers[l];
-            size_t sz = (size_t)L.expert_stride;
-            auto& lc = layer_cache_[l];
-            lc.n_tier_a = n_tier_a[l];
-            lc.n_tier_b = n_tier_b[l];
-            int tot = lc.n_tier_a + lc.n_tier_b;
-            lc.slots.resize((size_t)tot);
+            // Pass 1: Assign Tier-A/Tier-B slots and stream permanent Tier-A experts straight into VRAM
+            for (uint32_t l = 0; l < cfg.n_layers; ++l) {
+                const auto& L4 = idx_.expert_layers[l];
+                const size_t sz4 = (size_t)L4.expert_stride;
+                auto& lc = layer_cache_[l];
+                lc.n_tier_a = n_tier_a[l];
+                lc.n_tier_b = n_tier_b[l];
+                int tot = lc.n_tier_a + lc.n_tier_b;
+                lc.slots.resize((size_t)tot);
 
-            for (int s = 0; s < tot; ++s) {
-                bool is_tb = (s >= lc.n_tier_a);
-                uint8_t* vp = is_tb ? (hot_experts_vram_ + off_b) : (hot_experts_vram_ + off_a);
-                if (is_tb) off_b += sz; else off_a += sz;
+                for (int s = 0; s < tot; ++s) {
+                    bool is_tb = (s >= lc.n_tier_a);
+                    uint8_t* vp = is_tb ? (hot_experts_vram_ + off_b) : (hot_experts_vram_ + off_a);
+                    if (is_tb) off_b += sz4; else off_a += sz4;
 
-                int32_t eid = (int32_t)layer_ranked[l][(size_t)s];
-                size_t gid  = (size_t)l * cfg.n_expert + (size_t)eid;
-                lc.slots[(size_t)s] = {vp, eid, is_tb, false};
-                residency_[gid].vram_ptr   = vp;
-                residency_[gid].in_vram    = true;
-                residency_[gid].cache_slot = s;
-                if (!has_q4ht_prior) {
-                    expert_prior_[gid] = is_tb ? 0.45f : 0.85f;
+                    int32_t eid = (int32_t)layer_ranked[l][(size_t)s];
+                    size_t gid  = (size_t)l * cfg.n_expert + (size_t)eid;
+                    lc.slots[(size_t)s] = {vp, eid, is_tb, false};
+                    residency_[gid].vram_ptr   = vp;
+                    residency_[gid].in_vram    = true;
+                    residency_[gid].cache_slot = s;
+                    if (!has_q4ht_prior) {
+                        expert_prior_[gid] = is_tb ? 0.45f : 0.85f;
+                    }
+                    expert_score_[gid] = 0.0f;
+
+                    if (!is_tb) {
+                        is_tier_a_exp[gid] = true;
+                        residency_[gid].ram_ptr = nullptr;
+                        pread_exact(experts_4bit_fd_, h_pin_adapt_stage_[0], sz4, L4.layer_offset + (uint64_t)eid * sz4);
+                        Q4E_CUDA_CHECK(cudaMemcpy(vp, h_pin_adapt_stage_[0], sz4, cudaMemcpyHostToDevice));
+                        n_ta_tot++;
+                    } else {
+                        n_tb_tot++;
+                    }
+                    n_hot_tot++;
                 }
-                expert_score_[gid] = 0.0f;
-
-                Q4E_CUDA_CHECK(cudaMemcpy(vp, residency_[gid].ram_ptr, sz, cudaMemcpyHostToDevice));
-                n_hot_tot++;
-                if (is_tb) n_tb_tot++; else n_ta_tot++;
             }
-        }
 
-        printf("[q4e] Read-Only VRAM Cache: %zu slots (%.2f GiB, %.1f%% | TierA=%zu TierB=%zu borrow=%.0f MiB) | Full RAM mirror: %.2f GiB (pinned=%s)\n",
-               n_hot_tot, total_vram_alloc / (1024.0 * 1024.0 * 1024.0), 100.0 * n_hot_tot / total_exps,
-               n_ta_tot, n_tb_tot, tier_b_bytes / (1024.0 * 1024.0),
-               total_ram_bytes / (1024.0 * 1024.0 * 1024.0),
-               cold_experts_registered_ ? "YES" : "NO");
+            // Pass 2: Allocate compact anonymous mmap ONLY for !is_tier_a_exp, read from experts_4bit_fd_, pin via cudaHostRegister
+            size_t compact_4bit_bytes = 0;
+            for (uint32_t l = 0; l < cfg.n_layers; ++l) {
+                const size_t sz4 = (size_t)idx_.expert_layers[l].expert_stride;
+                for (uint32_t e = 0; e < cfg.n_expert; ++e) {
+                    if (!is_tier_a_exp[(size_t)l * cfg.n_expert + e]) compact_4bit_bytes += sz4;
+                }
+            }
+            cold_experts_bytes_ = compact_4bit_bytes;
+            if (compact_4bit_bytes > 0) {
+                const size_t alloc_sz = align_up(compact_4bit_bytes, 4096ULL);
+                void* p = ::mmap(nullptr, alloc_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                if (p == MAP_FAILED) throw std::runtime_error("mmap failed for Tier-A dedup 4-bit cold expert mirror");
+                cold_experts_ram_ = static_cast<uint8_t*>(p);
+                cold_experts_alloc_bytes_ = alloc_sz;
+
+                size_t cur_off = 0;
+                for (uint32_t l = 0; l < cfg.n_layers; ++l) {
+                    const auto& L4 = idx_.expert_layers[l];
+                    const size_t sz4 = (size_t)L4.expert_stride;
+                    for (uint32_t e = 0; e < cfg.n_expert; ++e) {
+                        size_t gid = (size_t)l * cfg.n_expert + e;
+                        if (is_tier_a_exp[gid]) {
+                            residency_[gid].ram_ptr = nullptr;
+                            continue;
+                        }
+                        uint8_t* dst = cold_experts_ram_ + cur_off;
+                        pread_exact(experts_4bit_fd_, dst, sz4, L4.layer_offset + (uint64_t)e * sz4);
+                        residency_[gid].ram_ptr = dst;
+                        cur_off += sz4;
+                    }
+                }
+                cudaError_t reg_err = cudaHostRegister(cold_experts_ram_, cold_experts_alloc_bytes_, cudaHostRegisterPortable);
+                if (reg_err == cudaSuccess) {
+                    cold_experts_registered_ = true;
+                } else {
+                    fprintf(stderr, "[q4e] WARN: cudaHostRegister(PORTABLE, %.2f GiB) failed: %s\n",
+                            cold_experts_alloc_bytes_ / (1024.0 * 1024.0 * 1024.0), cudaGetErrorString(reg_err));
+                    (void)cudaGetLastError();
+                }
+            }
+
+            // Pass 3: Upload initial Tier-B hot experts from pinned DDR5 -> VRAM (zero duplicate NVMe read!)
+            for (uint32_t l = 0; l < cfg.n_layers; ++l) {
+                const size_t sz4 = (size_t)idx_.expert_layers[l].expert_stride;
+                const auto& lc = layer_cache_[l];
+                for (int s = lc.n_tier_a; s < (int)lc.slots.size(); ++s) {
+                    const auto& sl = lc.slots[(size_t)s];
+                    size_t gid = (size_t)l * cfg.n_expert + (size_t)sl.exp_id;
+                    Q4E_CUDA_CHECK(cudaMemcpy(sl.vram_ptr, residency_[gid].ram_ptr, sz4, cudaMemcpyHostToDevice));
+                }
+            }
+
+            printf("[q4e] Read-Only VRAM Cache: %zu slots (%.2f GiB, %.1f%% | TierA=%zu TierB=%zu borrow=%.0f MiB) | Tier-A Dedup 4-bit Cold RAM: %.2f GiB (saved %.2f GiB DDR5, pinned=%s)\n",
+                   n_hot_tot, total_vram_alloc / (1024.0 * 1024.0 * 1024.0), 100.0 * n_hot_tot / total_exps,
+                   n_ta_tot, n_tb_tot, tier_b_bytes / (1024.0 * 1024.0),
+                   compact_4bit_bytes / (1024.0 * 1024.0 * 1024.0),
+                   (total_4bit_bytes - compact_4bit_bytes) / (1024.0 * 1024.0 * 1024.0),
+                   cold_experts_registered_ ? "YES" : "NO");
+        } else {
+            // Opt-in Legacy Full 16.25 GiB 4-bit Canonical RAM Mirror (Q4E_FULL_RAM_MIRROR=1)
+            std::vector<size_t> layer_ram_off(cfg.n_layers, 0);
+            size_t total_ram_bytes = 0;
+            for (uint32_t l = 0; l < cfg.n_layers; ++l) {
+                layer_ram_off[l] = total_ram_bytes;
+                total_ram_bytes += (size_t)cfg.n_expert * (size_t)idx_.expert_layers[l].expert_stride;
+            }
+            cold_experts_bytes_ = total_ram_bytes;
+            size_t alloc_sz = align_up(total_ram_bytes, 4096ULL);
+            void* p = ::mmap(nullptr, alloc_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (p == MAP_FAILED) throw std::runtime_error("mmap failed for full RAM expert mirror");
+            cold_experts_ram_ = static_cast<uint8_t*>(p);
+            cold_experts_alloc_bytes_ = alloc_sz;
+
+            for (uint32_t l = 0; l < cfg.n_layers; ++l) {
+                const auto& L = idx_.expert_layers[l];
+                size_t sz = (size_t)L.expert_stride;
+                size_t lbytes = (size_t)cfg.n_expert * sz;
+                pread_exact(experts_4bit_fd_, cold_experts_ram_ + layer_ram_off[l], lbytes, L.layer_offset);
+                for (uint32_t e = 0; e < cfg.n_expert; ++e) {
+                    size_t gid = (size_t)l * cfg.n_expert + e;
+                    residency_[gid].ram_ptr = cold_experts_ram_ + layer_ram_off[l] + (size_t)e * sz;
+                }
+            }
+            if (cold_experts_ram_ && cold_experts_alloc_bytes_ > 0) {
+                cudaError_t reg_err = cudaHostRegister(cold_experts_ram_, cold_experts_alloc_bytes_, cudaHostRegisterPortable);
+                if (reg_err == cudaSuccess) {
+                    cold_experts_registered_ = true;
+                } else {
+                    fprintf(stderr, "[q4e] WARN: cudaHostRegister(PORTABLE, %.2f GiB) failed: %s\n",
+                            cold_experts_alloc_bytes_ / (1024.0 * 1024.0 * 1024.0), cudaGetErrorString(reg_err));
+                    (void)cudaGetLastError();
+                }
+            }
+
+            for (uint32_t l = 0; l < cfg.n_layers; ++l) {
+                const auto& L = idx_.expert_layers[l];
+                size_t sz = (size_t)L.expert_stride;
+                auto& lc = layer_cache_[l];
+                lc.n_tier_a = n_tier_a[l];
+                lc.n_tier_b = n_tier_b[l];
+                int tot = lc.n_tier_a + lc.n_tier_b;
+                lc.slots.resize((size_t)tot);
+
+                for (int s = 0; s < tot; ++s) {
+                    bool is_tb = (s >= lc.n_tier_a);
+                    uint8_t* vp = is_tb ? (hot_experts_vram_ + off_b) : (hot_experts_vram_ + off_a);
+                    if (is_tb) off_b += sz; else off_a += sz;
+
+                    int32_t eid = (int32_t)layer_ranked[l][(size_t)s];
+                    size_t gid  = (size_t)l * cfg.n_expert + (size_t)eid;
+                    lc.slots[(size_t)s] = {vp, eid, is_tb, false};
+                    residency_[gid].vram_ptr   = vp;
+                    residency_[gid].in_vram    = true;
+                    residency_[gid].cache_slot = s;
+                    if (!has_q4ht_prior) {
+                        expert_prior_[gid] = is_tb ? 0.45f : 0.85f;
+                    }
+                    expert_score_[gid] = 0.0f;
+
+                    Q4E_CUDA_CHECK(cudaMemcpy(vp, residency_[gid].ram_ptr, sz, cudaMemcpyHostToDevice));
+                    n_hot_tot++;
+                    if (is_tb) n_tb_tot++; else n_ta_tot++;
+                }
+            }
+
+            printf("[q4e] Read-Only VRAM Cache: %zu slots (%.2f GiB, %.1f%% | TierA=%zu TierB=%zu borrow=%.0f MiB) | Full RAM mirror: %.2f GiB (pinned=%s)\n",
+                   n_hot_tot, total_vram_alloc / (1024.0 * 1024.0 * 1024.0), 100.0 * n_hot_tot / total_exps,
+                   n_ta_tot, n_tb_tot, tier_b_bytes / (1024.0 * 1024.0),
+                   total_ram_bytes / (1024.0 * 1024.0 * 1024.0),
+                   cold_experts_registered_ ? "YES" : "NO");
+        }
     }
 
     sync_hot_ptrs_to_gpu();
@@ -1034,9 +1146,9 @@ void Qwen4Engine::maybe_promote_cold_expert(int l, int best_cold_e, float best_c
     const size_t sz = (size_t)idx_.expert_layers[l].expert_stride;
 
     // 1. Find coldest resident slot NOT active in current step (zero race with stream_comp_!)
-    //    In P1 cold_q3k_active_ mode, Tier-A slots [0 .. lc.n_tier_a-1] have no DDR5 fallback copy
+    //    When Tier-A dedup (or P1 cold_q3k) is active, Tier-A slots [0 .. lc.n_tier_a-1] have no DDR5 fallback copy
     //    (saving ~3.6 GiB RAM!), so dynamic replacement strictly targets Tier-B slots [lc.n_tier_a .. end]!
-    const int s_begin = cold_q3k_active_ ? lc.n_tier_a : 0;
+    const int s_begin = (cold_q3k_active_ || tier_a_dedup_) ? lc.n_tier_a : 0;
     int v_idx = -1;
     float min_score = 1e30f;
     for (int s = s_begin; s < (int)lc.slots.size(); ++s) {
@@ -1130,7 +1242,7 @@ void Qwen4Engine::refill_empty_cache_slots() {
     for (uint32_t l = 0; l < cfg.n_layers; ++l) {
         auto& lc = layer_cache_[l];
         std::vector<int> empty_slots;
-        const int s_begin = cold_q3k_active_ ? lc.n_tier_a : 0;
+        const int s_begin = (cold_q3k_active_ || tier_a_dedup_) ? lc.n_tier_a : 0;
         for (int s = s_begin; s < (int)lc.slots.size(); ++s) {
             if (!lc.slots[s].borrowed && lc.slots[s].exp_id < 0) empty_slots.push_back(s);
         }
@@ -1161,9 +1273,12 @@ void Qwen4Engine::refill_empty_cache_slots() {
                                                cudaMemcpyHostToDevice, stream_copy_));
             } else if (cold_q3k_active_) {
                 const auto& L4 = idx_.expert_layers[l];
-                pread_exact(experts_4bit_fd_, h_pin_adapt_stage_[b & 7], sz, L4.layer_offset + (uint64_t)e * sz);
-                Q4E_CUDA_CHECK(cudaMemcpyAsync(sl.vram_ptr, h_pin_adapt_stage_[b & 7], sz,
+                const int slot = b & 7;
+                Q4E_CUDA_CHECK(cudaEventSynchronize(ev_adapt_[slot]));
+                pread_exact(experts_4bit_fd_, h_pin_adapt_stage_[slot], sz, L4.layer_offset + (uint64_t)e * sz);
+                Q4E_CUDA_CHECK(cudaMemcpyAsync(sl.vram_ptr, h_pin_adapt_stage_[slot], sz,
                                                cudaMemcpyHostToDevice, stream_copy_));
+                Q4E_CUDA_CHECK(cudaEventRecord(ev_adapt_[slot], stream_copy_));
                 b++;
             } else {
                 Q4E_CUDA_CHECK(cudaEventSynchronize(ev_adapt_[b]));
@@ -1277,11 +1392,11 @@ size_t Qwen4Engine::compute_prefill_arena_bytes(int M, int kv_fp16_cap) const {
 int Qwen4Engine::enter_prefill_borrow(int want_M) {
     if (tier_b_borrowed_ || !borrow_pool_vram_ || borrow_pool_bytes_ == 0) return M_DEC_CAP;
     int M = std::min(M_PF_MAX, want_M);
-    // Size pre-dequantized FP16 KV temp buffer to actual prompt reach (up to 32K tokens; 0 overhead for FP16 KV!)
+    // Size pre-dequantized FP16 KV temp buffer to actual prompt reach (up to 64K tokens; 0 overhead for FP16 KV!)
     int kv_cap = 0;
     if (opts_.kv_quant != 0) {
         int reach = pos_ + want_M;
-        if (reach <= 32768) {
+        if (reach <= 65536) {
             kv_cap = std::min(opts_.max_ctx, std::max(256, (int)align_up((size_t)reach, 256)));
         }
     }
@@ -1516,11 +1631,58 @@ void Qwen4Engine::load_optional_adapters() {
     }
 
     if (!opts_.lora_gguf_path.empty() && fs::exists(opts_.lora_gguf_path)) {
+        // Task 3: Check if dense LoRA tensors (ssm_out, attn_output, ffn_down_shexp) were already pre-fused in FP32
+        // during pack generation (marker: <pack_dir>/dense_lora_fused.txt -> line 1: basename, line 2: scale).
+        bool dense_lora_prefused = false;
+        std::string prefused_name;
+        float prefused_scale = 0.0f;
+        {
+            fs::path marker = fs::path(opts_.pack_dir) / "dense_lora_fused.txt";
+            if (fs::exists(marker)) {
+                std::ifstream mf(marker);
+                std::string line1, line2;
+                if (std::getline(mf, line1) && std::getline(mf, line2)) {
+                    auto trim_tail = [](std::string& s) {
+                        while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ' || s.back() == '\t')) {
+                            s.pop_back();
+                        }
+                    };
+                    trim_tail(line1);
+                    trim_tail(line2);
+                    char* endp = nullptr;
+                    float sc = std::strtof(line2.c_str(), &endp);
+                    std::string cur_base = fs::path(opts_.lora_gguf_path).filename().string();
+                    if (endp != line2.c_str() && line1 == cur_base && std::fabs(sc - opts_.lora_scale) < 1e-3f) {
+                        dense_lora_prefused = true;
+                        prefused_name  = line1;
+                        prefused_scale = sc;
+                    } else {
+                        fprintf(stderr, "[q4e] WARN: dense_lora_fused.txt (%s, scale=%s) does not match --lora %s (scale=%.6f); applying runtime dense LoRA\n",
+                                line1.c_str(), line2.c_str(), cur_base.c_str(), opts_.lora_scale);
+                    }
+                }
+            }
+        }
+
         GgufArchive lr;
         lr.open(opts_.lora_gguf_path);
         float lora_alpha = lr.get_f32("adapter.lora.alpha", -1.0f);
 
+        auto is_prefused_dense_tensor = [&](const std::string& name) -> bool {
+            if (!dense_lora_prefused) return false;
+            if (name.rfind("blk.", 0) != 0) return false;
+            size_t dot = name.find('.', 4);
+            if (dot == std::string::npos) return false;
+            int l = std::atoi(name.substr(4, dot - 4).c_str());
+            if (l < 0 || (uint32_t)l >= cfg.n_layers) return false;
+            std::string sfx = name.substr(dot + 1);
+            return (sfx == "ssm_out.weight.lora_a"        || sfx == "ssm_out.weight.lora_b" ||
+                    sfx == "attn_output.weight.lora_a"    || sfx == "attn_output.weight.lora_b" ||
+                    sfx == "ffn_down_shexp.weight.lora_a" || sfx == "ffn_down_shexp.weight.lora_b");
+        };
+
         auto can_fuse_dense = [&](const std::string& name) -> bool {
+            if (dense_lora_prefused) return false;
             if (name.rfind("blk.", 0) != 0) return false;
             size_t dot = name.find('.', 4);
             if (dot == std::string::npos) return false;
@@ -1548,6 +1710,7 @@ void Qwen4Engine::load_optional_adapters() {
 
         size_t total_perm_vram = 0, total_tmp_vram = 0, total_exps_ram = 0;
         for (const auto& name : lr.tensor_order()) {
+            if (is_prefused_dense_tensor(name)) continue;
             const auto& t = lr.tensor(name);
             if (can_fuse_dense(name)) {
                 total_tmp_vram = align_up(total_tmp_vram + t.nbytes);
@@ -1572,6 +1735,7 @@ void Qwen4Engine::load_optional_adapters() {
         size_t off_pv = 0, off_tv = 0, off_r = 0;
         std::vector<uint8_t> tmp;
         for (const auto& name : lr.tensor_order()) {
+            if (is_prefused_dense_tensor(name)) continue;
             const auto& t = lr.tensor(name);
             tmp.resize(t.nbytes);
             lr.read_tensor_bytes(t, 0, tmp.data(), t.nbytes);
@@ -1690,9 +1854,16 @@ void Qwen4Engine::load_optional_adapters() {
             Q4E_CUDA_CHECK(cudaStreamSynchronize(stream_comp_));
             Q4E_CUDA_CHECK(cudaFree(tmp_dense_vram));
         }
-        printf("[q4e] Loaded LoRA (%d Q8_0 dense fused in-place + %d dyn-dense + %d MoE-expert layers, r=%d, alpha=%.1f, scale=%.2f -> eff=%.3f, %.1f MB VRAM + %.1f MB RAM)\n",
-               fused_dense, bound_dense, bound_exps, sample_r, lora_alpha > 0 ? lora_alpha : (float)sample_r,
-               opts_.lora_scale, eff_scale_for(sample_r), total_perm_vram / 1e6, total_exps_ram / 1e6);
+        if (dense_lora_prefused) {
+            printf("[q4e] Dense LoRA pre-fused in FP32 (%s, scale=%.2f) -> skipped runtime dense LoRA, bound %d MoE-expert layers (r=%d, alpha=%.1f -> eff=%.3f, %.1f MB VRAM + %.1f MB RAM)\n",
+                   prefused_name.c_str(), prefused_scale, bound_exps, sample_r,
+                   lora_alpha > 0 ? lora_alpha : (float)sample_r,
+                   eff_scale_for(sample_r), total_perm_vram / 1e6, total_exps_ram / 1e6);
+        } else {
+            printf("[q4e] Loaded LoRA (%d Q8_0 dense fused in-place + %d dyn-dense + %d MoE-expert layers, r=%d, alpha=%.1f, scale=%.2f -> eff=%.3f, %.1f MB VRAM + %.1f MB RAM)\n",
+                   fused_dense, bound_dense, bound_exps, sample_r, lora_alpha > 0 ? lora_alpha : (float)sample_r,
+                   opts_.lora_scale, eff_scale_for(sample_r), total_perm_vram / 1e6, total_exps_ram / 1e6);
+        }
     }
 }
 
@@ -2079,8 +2250,11 @@ void Qwen4Engine::run_moe_layer_prefill_dma(int l, int M) {
     const int pf_cpu_nt = (pf_cpu_nt_env >= 0) ? pf_cpu_nt_env : ((M <= 1792) ? 8 : 0);
     const bool do_tc_cpu_peel = (use_tc_int8_moe && cold_experts_registered_ && d_pf_cold_ring_ != nullptr &&
                                  pf_cold_ring_slots_ >= 8 && pf_cpu_nt > 0 && !opts_.force_gpu_moe && M >= 96);
+    // P1 Q3_K medium prefill (96 <= M < 256): async D2H d_mixed_ -> h_pin_mixed_ on stream_pcie_ so CPU Q3_K gets exact activations!
+    // For large prefill (M >= 256) under cold_q3k_active_, stream 4-bit cold experts from experts_4bit_fd_ onto GPU instead!
+    const bool do_q3k_cpu_pf  = (cold_q3k_active_ && !opts_.force_gpu_moe && M >= 96 && M < 256);
     const bool do_cpu_peel = false;
-    if (do_tc_cpu_peel) {
+    if (do_tc_cpu_peel || do_q3k_cpu_pf) {
         // Full-duplex PCIe overlap: D2H d_mixed_ on dedicated D2H Copy Engine (stream_pcie_) -> 0 H2D contention!
         Q4E_CUDA_CHECK(cudaEventRecord(ev_pcie_, stream_comp_));
         Q4E_CUDA_CHECK(cudaStreamWaitEvent(stream_pcie_, ev_pcie_, 0));
@@ -2583,9 +2757,9 @@ void Qwen4Engine::run_moe_layer_prefill_dma(int l, int M) {
         }
         int n_cold_gpu = n_cold - n_peel;
         if (n_cold_gpu > 0) {
-            if (cold_q3k_active_ && !opts_.force_gpu_moe) {
-                // P1 Fast In-Place DDR5 Q3_K Prefill: compute ALL remaining cold experts across 8 Zen 4 AVX-512 cores
-                // directly from the 3-bit DDR5 mirror (0 NVMe I/O, 0 PCIe staging, +31% higher effective BW than 4-bit)!
+            if (cold_q3k_active_ && !opts_.force_gpu_moe && M < 256) {
+                // P1 Fast In-Place DDR5 Q3_K Medium Prefill (96 <= M < 256): compute remaining cold experts
+                // across 8 Zen 4 AVX-512 cores after waiting for async D2H ev_h2d_[0] -> h_pin_mixed_!
                 if (n_peel > 0) {
                     cpu_moe_.wait_experts_batch_async();
                     Q4E_CUDA_CHECK(cudaMemcpyAsync(d_block_out_, h_pin_cpu_moe_, (size_t)M * n_embd * sizeof(uint16_t),
@@ -2626,7 +2800,8 @@ void Qwen4Engine::run_moe_layer_prefill_dma(int l, int M) {
                     cold_eids[i] = e;
                 }
                 if (cold_q3k_active_) {
-                    // --force-gpu-moe debug path under P1: stream 4-bit blobs from experts_4bit_fd_
+                    // Large prefill (M >= 256) or --force-gpu-moe under P1: stream 4-bit cold experts from experts_4bit_fd_
+                    // via 4-slot double-buffered pinned staging -> GPU TC forward + MoE expert LoRA!
                     const size_t sz4 = (size_t)L.expert_stride;
                     for (int idx = 0; idx < n_cold_gpu; ++idx) {
                         int b = idx & 3;
@@ -2636,16 +2811,27 @@ void Qwen4Engine::run_moe_layer_prefill_dma(int l, int M) {
                         Q4E_CUDA_CHECK(cudaMemcpyAsync(d_exp_stage_[b], h_pin_exp_stage_[b], sz4, cudaMemcpyHostToDevice, stream_copy_));
                         Q4E_CUDA_CHECK(cudaEventRecord(ev_h2d_[b], stream_copy_));
                         Q4E_CUDA_CHECK(cudaEventRecord(ev_dma_[b], stream_copy_));
+                        (void)cudaStreamQuery(stream_copy_);
                         Q4E_CUDA_CHECK(cudaStreamWaitEvent(stream_comp_, ev_dma_[b], 0));
                         gpu_expert_forward_batch_soa_dev(d_exp_stage_[b], L, d_mixed_, Q8_SLOT_MIXED,
                                                          d_bkt_tok_ + cold_offs[idx], d_bkt_w_ + cold_offs[idx],
                                                          cold_cnts[idx], d_exp_inter_, d_moe_out_, n_embd, n_ff, stream_comp_);
+                        if (W.lora_exps_d_a_gpu) {
+                            int eid = cold_eids[idx];
+                            const uint8_t* la = reinterpret_cast<const uint8_t*>(W.lora_exps_d_a_gpu) + (size_t)eid * W.lora_exps_a_stride;
+                            const uint8_t* lb = reinterpret_cast<const uint8_t*>(W.lora_exps_d_b_gpu) + (size_t)eid * W.lora_exps_b_stride;
+                            gpu_expert_batch_lora_down_accum(la, lb, W.lora_exps_dt, W.lora_exps_r, W.lora_exps_scale,
+                                                             d_exp_inter_, d_bkt_tok_ + cold_offs[idx], d_bkt_w_ + cold_offs[idx],
+                                                             cold_cnts[idx], d_moe_out_, n_embd, n_ff, stream_comp_);
+                        }
                         Q4E_CUDA_CHECK(cudaEventRecord(ev_comp_[b], stream_comp_));
                     }
                 } else {
                     run_moe_cold_dma_gpu(cold_ptrs, cold_offs, cold_cnts, cold_eids, n_cold_gpu, L, &W, n_embd, n_ff, cold_experts_registered_);
                 }
             }
+        } else if (do_q3k_cpu_pf) {
+            Q4E_CUDA_CHECK(cudaStreamWaitEvent(stream_comp_, ev_h2d_[0], 0));
         }
         if (n_peel > 0) {
             cpu_moe_.wait_experts_batch_async();
@@ -2954,18 +3140,18 @@ void Qwen4Engine::enqueue_trunk_layer(int l, int M, bool use_mailbox, uint32_t m
         }();
         static const int xlayer_pf_n = [] {
             const char* e = std::getenv("Q4E_XLAYER_PF_N");
-            int n = e ? std::atoi(e) : 3;
+            int n = e ? std::atoi(e) : 5;
             if (n < 0) n = 0;
             if (n > MAX_PF_COLD) n = MAX_PF_COLD;
             return n;
         }();
         static const float xlayer_pf_minw = [] {
             const char* e = std::getenv("Q4E_XLAYER_PF_MINW");
-            return e ? std::strtof(e, nullptr) : 0.08f;
+            return e ? std::strtof(e, nullptr) : 0.04f;
         }();
         static const bool xlayer_pf_spec_only = [] {
             const char* e = std::getenv("Q4E_XLAYER_PF_AR");
-            return e ? (std::atoi(e) == 0) : false;
+            return e ? (std::atoi(e) == 0) : true; // default 0: skip M==1 AR (0 GPU overhead), run only for M>=2!
         }();
         if (xlayer_pf_on > 0 && (!xlayer_pf_spec_only || M >= 2) && (l + 1) < (int)cfg.n_layers && M <= MAX_DEC_M) {
             const int nl    = l + 1;
@@ -3045,7 +3231,8 @@ void Qwen4Engine::enqueue_trunk_layer(int l, int M, bool use_mailbox, uint32_t m
     }
 }
 
-void Qwen4Engine::process_mailbox_layer(int l, int M, uint32_t seq) {
+void Qwen4Engine::process_mailbox_layer(int l, int M, uint32_t seq,
+                                        const int* pf_eids, int n_pf_eids) {
     const auto& cfg = idx_.cfg;
     const auto& L   = idx_.expert_layers[l];
     const int top_k = (int)cfg.n_expert_used;
@@ -3138,6 +3325,39 @@ void Qwen4Engine::process_mailbox_layer(int l, int M, uint32_t seq) {
         }
     }
 
+    // Task 4: Stable-partition cold_list so L3-prefetched hits sit at [0 .. n_pf_hits-1]
+    // and execute FIRST while still hot in 16 MiB shared L3 before un-prefetched cold experts evict them!
+    if (pf_eids != nullptr && n_pf_eids > 0 && n_cold_jobs > 1) {
+        ColdExpertJob tmp_list[96];
+        int           tmp_eids[96];
+        float         tmp_scores[96];
+        bool          is_pf[96] = {};
+        int           n_pf_hits = 0;
+        for (int i = 0; i < n_cold_jobs; ++i) {
+            for (int j = 0; j < n_pf_eids; ++j) {
+                if (cold_eids[i] == pf_eids[j]) {
+                    is_pf[i] = true;
+                    n_pf_hits++;
+                    break;
+                }
+            }
+        }
+        if (n_pf_hits > 0 && n_pf_hits < n_cold_jobs) {
+            int dst_pf = 0, dst_rest = n_pf_hits;
+            for (int i = 0; i < n_cold_jobs; ++i) {
+                int d = is_pf[i] ? dst_pf++ : dst_rest++;
+                tmp_list[d]   = cold_list[i];
+                tmp_eids[d]   = cold_eids[i];
+                tmp_scores[d] = cold_scores[i];
+            }
+            for (int i = 0; i < n_cold_jobs; ++i) {
+                cold_list[i]   = tmp_list[i];
+                cold_eids[i]   = tmp_eids[i];
+                cold_scores[i] = tmp_scores[i];
+            }
+        }
+    }
+
     uint64_t done_promo_mask[4] = {0, 0, 0, 0};
     if (n_cold_jobs > 0) {
         static const int pcie_div = std::getenv("Q4E_PCIE_DIV") ? std::atoi(std::getenv("Q4E_PCIE_DIV")) : 4;
@@ -3182,9 +3402,10 @@ void Qwen4Engine::process_mailbox_layer(int l, int M, uint32_t seq) {
                 // Coalesced Compute + Cache Promotion in ONE single zero-copy 112us PCIe transfer (ZERO extra DMA -> never cap by step_promos_!)
                 if (opts_.enable_dynamic_hot && l < (int)layer_cache_.size() && !residency_[new_gid].in_vram) {
                     auto& lc = layer_cache_[l];
+                    const int s_begin = (cold_q3k_active_ || tier_a_dedup_) ? lc.n_tier_a : 0;
                     int v_idx = -1;
                     float min_sc = 1e30f;
-                    for (int s = 0; s < (int)lc.slots.size(); ++s) {
+                    for (int s = s_begin; s < (int)lc.slots.size(); ++s) {
                         const auto& sl = lc.slots[s];
                         if (sl.borrowed) continue;
                         if (sl.exp_id < 0) { v_idx = s; min_sc = -1.0f; break; }
@@ -3547,7 +3768,7 @@ void Qwen4Engine::run_single_chunk(const int32_t* tokens, int M, float* out_logi
         int n_cold_layers = 0, tot_cold_exps = 0, tot_hot_exps = 0;
         static const bool xlayer_pf_on = [] {
             const char* e = std::getenv("Q4E_XLAYER_PF");
-            return e && std::atoi(e) != 0;
+            return e && std::atoi(e) > 0;
         }();
         int t_pf_layers = 0, t_pf_pred = 0, t_pf_hit = 0, t_pf_cold = 0;
         const uint64_t pf_bytes_start = cpu_moe_.pf_bytes_fetched();
@@ -3579,9 +3800,9 @@ void Qwen4Engine::run_single_chunk(const int32_t* tokens, int M, float* out_logi
         }();
         static const bool xlayer_pf_spec_only = [] {
             const char* e = std::getenv("Q4E_XLAYER_PF_AR");
-            return e ? (std::atoi(e) == 0) : false;
+            return e ? (std::atoi(e) == 0) : true; // default 0: skip M==1 AR, run only for M>=2!
         }();
-        const bool step_pf_on = xlayer_pf_on && (!xlayer_pf_spec_only || M >= 2);
+        const bool step_pf_on = xlayer_pf_on && xlayer_pf_runtime_ && (!xlayer_pf_spec_only || M >= 2);
         auto proc_layer = [&](int l, uint32_t seq) {
             auto tw0 = clk::now();
             MoeMailboxSlot& mb = h_mailbox_[l];
@@ -3627,11 +3848,12 @@ void Qwen4Engine::run_single_chunk(const int32_t* tokens, int M, float* out_logi
             uint32_t spins = 0;
             while ((int32_t)(gpu_seq_ref.load(std::memory_order_acquire) - seq) < 0) {
                 _mm_pause();
-                if (step_pf_on && !pf_checked && (++spins & 63u) == 0u) try_start_pf();
-                else ++spins;
+                ++spins;
+                if (step_pf_on && !pf_checked && (spins & 63u) == 0u) try_start_pf();
                 if ((spins & 0xFFFFu) == 0u) {
                     cudaError_t qerr = cudaStreamQuery(stream_comp_);
                     if (qerr != cudaSuccess && qerr != cudaErrorNotReady) {
+                        if (pf_active) cpu_moe_.finish_l3_prefetch();
                         throw std::runtime_error(std::string("CUDA stream failed during mailbox wait at layer ") +
                                                  std::to_string(l) + ": " + cudaGetErrorString(qerr));
                     }
@@ -3667,7 +3889,7 @@ void Qwen4Engine::run_single_chunk(const int32_t* tokens, int M, float* out_logi
                     t_pf_layers++; t_pf_pred += pf_pred; t_pf_hit += pf_hit;
                 }
             }
-            process_mailbox_layer(l, M, seq);
+            process_mailbox_layer(l, M, seq, pf_pred > 0 ? pf_eids : nullptr, pf_pred);
             auto tw2 = clk::now();
             double cm_us = std::chrono::duration<double, std::micro>(tw2 - tw1).count();
             if (do_prof) {
@@ -3744,7 +3966,7 @@ void Qwen4Engine::run_single_chunk(const int32_t* tokens, int M, float* out_logi
                 fprintf(stderr, "[prof-graph M=%d #%d] tot=%.2fms | enq=%.2fms | ple=%.2fms | wait_gpu=%.2fms | cpu_moe=%.2fms (cold=%d hot=%d cl=%d/40) | final_sync=%.2fms\n",
                         M, pcnt, tot_ms, t_enq/1000.0, t_ple/1000.0, t_wait_gpu/1000.0, t_cpu_moe/1000.0,
                         tot_cold_exps, tot_hot_exps, n_cold_layers, t_final_sync/1000.0);
-                if (xlayer_pf_on) {
+                if (step_pf_on) {
                     fprintf(stderr, "[pf M=%d #%d] layers=%d/40 pred=%d hitPred=%.1f%% recall=%.1f%% bytes=%.2fMB aborts=%llu\n",
                             M, pcnt, t_pf_layers, t_pf_pred,
                             t_pf_pred ? 100.0 * (double)t_pf_hit / (double)t_pf_pred : 0.0,
@@ -5566,7 +5788,7 @@ int Qwen4Engine::rebalance_hot_experts(int max_swaps) {
         if (lc.slots.empty()) continue;
 
         std::vector<std::pair<float, int>> hots, colds;
-        const int s_begin = cold_q3k_active_ ? lc.n_tier_a : 0;
+        const int s_begin = (cold_q3k_active_ || tier_a_dedup_) ? lc.n_tier_a : 0;
         for (int s = s_begin; s < (int)lc.slots.size(); ++s) {
             if (lc.slots[s].borrowed) continue;
             int oe = lc.slots[s].exp_id;
@@ -5617,8 +5839,11 @@ int Qwen4Engine::rebalance_hot_experts(int max_swaps) {
             Q4E_CUDA_CHECK(cudaMemcpyAsync(sl.vram_ptr, residency_[new_gid].ram_ptr, sz, cudaMemcpyHostToDevice, stream_copy_));
         } else if (cold_q3k_active_) {
             const auto& L4 = idx_.expert_layers[c.l];
-            pread_exact(experts_4bit_fd_, h_pin_adapt_stage_[b & 7], sz, L4.layer_offset + (uint64_t)c.new_e * sz);
-            Q4E_CUDA_CHECK(cudaMemcpyAsync(sl.vram_ptr, h_pin_adapt_stage_[b & 7], sz, cudaMemcpyHostToDevice, stream_copy_));
+            const int slot = b & 7;
+            Q4E_CUDA_CHECK(cudaEventSynchronize(ev_adapt_[slot]));
+            pread_exact(experts_4bit_fd_, h_pin_adapt_stage_[slot], sz, L4.layer_offset + (uint64_t)c.new_e * sz);
+            Q4E_CUDA_CHECK(cudaMemcpyAsync(sl.vram_ptr, h_pin_adapt_stage_[slot], sz, cudaMemcpyHostToDevice, stream_copy_));
+            Q4E_CUDA_CHECK(cudaEventRecord(ev_adapt_[slot], stream_copy_));
             b++;
         } else {
             Q4E_CUDA_CHECK(cudaEventSynchronize(ev_adapt_[b]));

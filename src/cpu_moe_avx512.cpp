@@ -783,7 +783,127 @@ void CpuMoePool::dispatch_phase(int ph) {
     }
 }
 
-// ---- P0: preemptible core-aligned L2/L3 prefetch (runs across all n_threads_ cores!) ----
+namespace {
+
+enum class PfMode : int {
+    Scalar = 0, // Default: low-power 64B-strided scalar uint64_t loads on tid=1..pf_threads (0 AVX-512!)
+    Touch  = 1, // Legacy: AVX-512 streaming loads across all n_threads_
+    Hint   = 2, // Legacy: software _mm_prefetch T2 + 1B page touch across all n_threads_
+};
+
+static PfMode get_pf_mode() {
+    static const PfMode mode = [] {
+        const char* e = std::getenv("Q4E_XLAYER_PF_MODE");
+        if (!e || !e[0]) return PfMode::Scalar;
+        if (e[0] == 't' || e[0] == 'T') return PfMode::Touch;
+        if (e[0] == 'h' || e[0] == 'H') return PfMode::Hint;
+        return PfMode::Scalar;
+    }();
+    return mode;
+}
+
+static int get_pf_threads(int max_workers) {
+    static const int env_nt = [] {
+        const char* e = std::getenv("Q4E_XLAYER_PF_THREADS");
+        return e ? std::atoi(e) : 3;
+    }();
+    if (max_workers <= 0) return 0;
+    return std::clamp(env_nt, 1, max_workers);
+}
+
+// Separate noinline pure-scalar helper so NO YMM/ZMM registers or AVX-512 state transitions
+// are ever emitted on the default low-power L3 prefetch path!
+[[gnu::noinline]]
+static bool pf_stream_range_scalar(const uint8_t* base, size_t off_beg, size_t off_end,
+                                   const uint32_t* gpu_seq_ptr, uint32_t target_seq,
+                                   const std::atomic<uint32_t>& abort_flag,
+                                   uint64_t& local_fetched, bool& aborted, uint64_t& s_acc) {
+    constexpr size_t CHUNK = 4096; // ~0.12 us abort granularity -> zero barrier bubble when GPU arrives!
+    size_t sr = off_beg & ~size_t(63);
+    const size_t er = off_end;
+    uint64_t acc = s_acc;
+    while (sr < er) {
+        if (gpu_seq_ptr != nullptr) {
+            const uint32_t gs = __atomic_load_n(gpu_seq_ptr, __ATOMIC_ACQUIRE);
+            if ((int32_t)(gs - target_seq) >= 0) {
+                s_acc = acc;
+                aborted = true;
+                return false;
+            }
+        }
+        if (abort_flag.load(std::memory_order_acquire) != 0) {
+            s_acc = acc;
+            aborted = true;
+            return false;
+        }
+        const size_t step_end = (sr + CHUNK < er) ? (sr + CHUNK) : er;
+        const uint8_t* ptr = base + sr;
+        const uint8_t* end = base + step_end;
+        for (; ptr + 256 <= end; ptr += 256) {
+            acc ^= *reinterpret_cast<const volatile uint64_t*>(ptr +   0);
+            acc ^= *reinterpret_cast<const volatile uint64_t*>(ptr +  64);
+            acc ^= *reinterpret_cast<const volatile uint64_t*>(ptr + 128);
+            acc ^= *reinterpret_cast<const volatile uint64_t*>(ptr + 192);
+        }
+        for (; ptr + 8 <= end; ptr += 64) {
+            acc ^= *reinterpret_cast<const volatile uint64_t*>(ptr);
+        }
+        if (ptr < end) {
+            acc ^= *reinterpret_cast<const volatile uint8_t*>(ptr);
+        }
+        local_fetched += (step_end - sr);
+        sr = step_end;
+    }
+    s_acc = acc;
+    return true;
+}
+
+[[gnu::noinline]]
+static bool pf_stream_range_touch_or_hint(const uint8_t* base, size_t off_beg, size_t off_end,
+                                          bool hint_only,
+                                          const uint32_t* gpu_seq_ptr, uint32_t target_seq,
+                                          const std::atomic<uint32_t>& abort_flag,
+                                          uint64_t& local_fetched, bool& aborted) {
+    constexpr size_t CHUNK = 4096;
+    size_t sr = off_beg & ~size_t(63);
+    const size_t er = off_end;
+    __m512i acc = _mm512_setzero_si512();
+    while (sr < er) {
+        if (gpu_seq_ptr != nullptr) {
+            const uint32_t gs = __atomic_load_n(gpu_seq_ptr, __ATOMIC_ACQUIRE);
+            if ((int32_t)(gs - target_seq) >= 0) {
+                aborted = true;
+                asm volatile("" :: "v"(acc) : "memory");
+                return false;
+            }
+        }
+        if (abort_flag.load(std::memory_order_acquire) != 0) {
+            aborted = true;
+            asm volatile("" :: "v"(acc) : "memory");
+            return false;
+        }
+        const size_t step_end = (sr + CHUNK < er) ? (sr + CHUNK) : er;
+        if (!hint_only) {
+            for (size_t off = sr; off < step_end; off += 64) {
+                acc = _mm512_xor_si512(acc, _mm512_loadu_si512(reinterpret_cast<const void*>(base + off)));
+            }
+        } else {
+            volatile uint8_t sink = base[sr];
+            (void)sink;
+            for (size_t off = sr; off < step_end; off += 64) {
+                _mm_prefetch(reinterpret_cast<const char*>(base + off), _MM_HINT_T2);
+            }
+        }
+        local_fetched += (step_end - sr);
+        sr = step_end;
+    }
+    asm volatile("" :: "v"(acc) : "memory");
+    return true;
+}
+
+} // namespace
+
+// ---- P0: preemptible low-power L3 prefetch (default: scalar on tid=1..pf_threads, 0 AVX-512!) ----
 void CpuMoePool::start_l3_prefetch(const PfBlob* blobs, int n_blobs,
                                    const uint32_t* abort_gpu_seq, uint32_t target_seq) {
     if (n_threads_ <= 1 || n_blobs <= 0) return;
@@ -814,6 +934,9 @@ void CpuMoePool::start_l3_prefetch(const PfBlob* blobs, int n_blobs,
 
 void CpuMoePool::run_caller_prefetch_shard() {
     if (n_threads_ <= 1 || pf_n_blobs_ <= 0) return;
+    // In default low-power scalar mode, core 0 stays spinning low-power on mb.gpu_seq
+    // (instant wakeup/abort + zero extra CPU TDP so GPU Dynamic Boost stays maxed out!).
+    if (get_pf_mode() == PfMode::Scalar) return;
     exec_prefetch_shard(0);
 }
 
@@ -824,81 +947,68 @@ void CpuMoePool::finish_l3_prefetch() {
 }
 
 void CpuMoePool::exec_prefetch_shard(int tid) {
-    // Mode: "touch" (default, real SIMD streaming load into this core's 1 MiB L2 + 16 MiB shared L3)
-    //       "hint"  (software _mm_prefetch T2 + 1 byte touch per 4 KiB page)
-    static const bool pf_hint_only = [] {
-        const char* e = std::getenv("Q4E_XLAYER_PF_MODE");
-        return e && (e[0] == 'h' || e[0] == 'H');
-    }();
+    const PfMode mode = get_pf_mode();
     const int nt = n_threads_;
     if (tid < 0 || tid >= nt || pf_n_blobs_ <= 0) return;
 
-    auto should_abort = [&]() -> bool {
-        if (pf_gpu_seq_ptr_ != nullptr) {
-            const uint32_t gs = __atomic_load_n(pf_gpu_seq_ptr_, __ATOMIC_ACQUIRE);
-            if ((int32_t)(gs - pf_target_seq_) >= 0) return true;
-        }
-        return pf_abort_.load(std::memory_order_acquire) != 0;
-    };
+    int wi = tid;
+    int denom = nt;
+    if (mode == PfMode::Scalar) {
+        const int pf_nt = get_pf_threads(nt - 1);
+        if (tid < 1 || tid > pf_nt) return; // Only workers tid=1..pf_nt prefetch; caller + idle workers stay low-power!
+        wi = tid - 1;
+        denom = pf_nt;
+    }
 
-    constexpr size_t CHUNK = 4096; // ~0.12 us abort granularity -> zero barrier bubble when GPU arrives!
-    __m512i acc = _mm512_setzero_si512();
-    bool aborted = false;
-    uint64_t local_fetched = 0;
-
-    auto stream_range = [&](const uint8_t* base, size_t off_beg, size_t off_end) -> bool {
-        size_t sr = off_beg & ~size_t(63);
-        const size_t er = off_end;
-        while (sr < er) {
-            if (should_abort()) { aborted = true; return false; }
-            const size_t step_end = (sr + CHUNK < er) ? (sr + CHUNK) : er;
-            if (!pf_hint_only) {
-                for (size_t off = sr; off < step_end; off += 64) {
-                    acc = _mm512_xor_si512(acc, _mm512_loadu_si512(reinterpret_cast<const void*>(base + off)));
-                }
-            } else {
-                volatile uint8_t sink = base[sr];
-                (void)sink;
-                for (size_t off = sr; off < step_end; off += 64) {
-                    _mm_prefetch(reinterpret_cast<const char*>(base + off), _MM_HINT_T2);
-                }
-            }
-            local_fetched += (step_end - sr);
-            sr = step_end;
-        }
-        return true;
-    };
-
-    // Prefetch up to 3 top-confidence blobs (3 x 208 KiB = 624 KiB/core < 1 MiB private L2!)
-    // partitioned identically across [0 .. nt-1] so each core warms its OWN L2 + shared L3
-    // WITHOUT overflowing 1 MiB private L2 or evicting earlier prefetched blobs / dec_y_tls_!
-    const int d_r0 = (n_embd_ * tid) / nt;
-    const int d_r1 = (n_embd_ * (tid + 1)) / nt;
-    const int gu_r0 = (2 * n_ff_exp_ * tid) / nt;
-    const int gu_r1 = (2 * n_ff_exp_ * (tid + 1)) / nt;
+    const int gu_r0 = (2 * n_ff_exp_ * wi) / denom;
+    const int gu_r1 = (2 * n_ff_exp_ * (wi + 1)) / denom;
+    const int d_r0  = (n_embd_ * wi) / denom;
+    const int d_r1  = (n_embd_ * (wi + 1)) / denom;
     const size_t nb_gu = (size_t)(n_embd_ / 256);
     const size_t nb_d  = (size_t)(n_ff_exp_ / 256);
-    const int max_l2_blobs = std::min(pf_n_blobs_, 3);
+    const int n_blobs = pf_n_blobs_; // Prefetch ALL predicted blobs (up to PF_MAX_BLOBS=6, ~8-9.7 MiB < 16 MiB L3!)
 
-    for (int i = 0; i < max_l2_blobs; ++i) {
+    bool aborted = false;
+    uint64_t local_fetched = 0;
+    uint64_t s_acc = 0;
+
+    auto stream_part = [&](const uint8_t* base, size_t off_beg, size_t off_end) -> bool {
+        if (mode == PfMode::Scalar) {
+            return pf_stream_range_scalar(base, off_beg, off_end, pf_gpu_seq_ptr_, pf_target_seq_,
+                                          pf_abort_, local_fetched, aborted, s_acc);
+        }
+        return pf_stream_range_touch_or_hint(base, off_beg, off_end, mode == PfMode::Hint,
+                                             pf_gpu_seq_ptr_, pf_target_seq_,
+                                             pf_abort_, local_fetched, aborted);
+    };
+
+    // Pass 1: Prioritize gu_qs + gu_meta across ALL blobs first so exec_gate_up_shard hits warm L3 immediately!
+    for (int i = 0; i < n_blobs && !aborted; ++i) {
         const uint8_t* p = pf_ptr_[i];
         const ExpertLayerLayout* L = pf_layout_[i];
         if (!p || !L) continue;
-
         const size_t gu_qs_row   = nb_gu * soa_qs_bytes_per_block(L->gu_dtype);
         const size_t gu_meta_row = nb_gu * soa_meta_bytes_per_block(L->gu_dtype);
-        const size_t d_qs_row    = nb_d  * soa_qs_bytes_per_block(L->d_dtype);
-        const size_t d_meta_row  = nb_d  * soa_meta_bytes_per_block(L->d_dtype);
+        if (!stream_part(p + L->gu_qs_off,   (size_t)gu_r0 * gu_qs_row,   (size_t)gu_r1 * gu_qs_row))   break;
+        if (!stream_part(p + L->gu_meta_off, (size_t)gu_r0 * gu_meta_row, (size_t)gu_r1 * gu_meta_row)) break;
+    }
 
-        if (!stream_range(p + L->gu_qs_off,   (size_t)gu_r0 * gu_qs_row,   (size_t)gu_r1 * gu_qs_row))   break;
-        if (!stream_range(p + L->gu_meta_off, (size_t)gu_r0 * gu_meta_row, (size_t)gu_r1 * gu_meta_row)) break;
-        if (!stream_range(p + L->d_qs_off,    (size_t)d_r0  * d_qs_row,    (size_t)d_r1  * d_qs_row))    break;
-        if (!stream_range(p + L->d_meta_off,  (size_t)d_r0  * d_meta_row,  (size_t)d_r1  * d_meta_row))  break;
+    // Pass 2: Then stream d_qs + d_meta across ALL blobs into shared L3
+    for (int i = 0; i < n_blobs && !aborted; ++i) {
+        const uint8_t* p = pf_ptr_[i];
+        const ExpertLayerLayout* L = pf_layout_[i];
+        if (!p || !L) continue;
+        const size_t d_qs_row   = nb_d * soa_qs_bytes_per_block(L->d_dtype);
+        const size_t d_meta_row = nb_d * soa_meta_bytes_per_block(L->d_dtype);
+        if (!stream_part(p + L->d_qs_off,   (size_t)d_r0 * d_qs_row,   (size_t)d_r1 * d_qs_row))   break;
+        if (!stream_part(p + L->d_meta_off, (size_t)d_r0 * d_meta_row, (size_t)d_r1 * d_meta_row)) break;
     }
 
     if (local_fetched > 0) pf_bytes_fetched_.fetch_add(local_fetched, std::memory_order_relaxed);
     if (aborted) pf_aborts_.fetch_add(1, std::memory_order_relaxed);
-    asm volatile("" :: "v"(acc) : "memory");
+    if (mode == PfMode::Scalar) {
+        asm volatile("" :: "r"(s_acc) : "memory");
+    }
 }
 
 void CpuMoePool::worker_main(int tid) {

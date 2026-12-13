@@ -282,12 +282,13 @@ private:
     size_t   tok_embd_alloc_bytes_ = 0;
     bool     tok_embd_registered_  = false;
     void*    d_tok_embd_mapped_    = nullptr; // GPU zero-copy mapped pointer to tok_embd_ptr_
-    uint8_t* cold_experts_ram_ = nullptr; // RAM mirror of cold experts (16.25 GiB 4-bit OR ~9.7 GiB P1 Q3_K excluding Tier-A!)
+    uint8_t* cold_experts_ram_ = nullptr; // RAM mirror of cold experts (Tier-A dedup ~12.6 GiB 4-bit OR ~10.6 GiB P1 Q3_K!)
     size_t   cold_experts_bytes_ = 0;
     size_t   cold_experts_alloc_bytes_ = 0;
     bool     cold_experts_registered_ = false;
     bool     cold_q3k_active_ = false;               // P1: true when CPU cold experts use Planar Q3_K SOA + 4-bit NVMe pread promotions
-    int      experts_4bit_fd_ = -1;                  // P1: persistent O_RDONLY fd to 4-bit experts.q4e for lossless VRAM promotions
+    bool     tier_a_dedup_ = false;                  // Zero-loss 4-bit Tier-A dedup: Tier-A permanent in VRAM (ram_ptr=nullptr), saves ~3.6 GiB DDR5!
+    int      experts_4bit_fd_ = -1;                  // Persistent O_RDONLY fd to 4-bit experts.q4e for lossless VRAM loads/promotions
     std::vector<ExpertLayerLayout> cold_expert_layouts_; // P1: per-layer layout matching cold_experts_ram_ (Q3_K or original 4-bit)
     uint8_t* h_pin_adapt_stage_[8]{};                // P1: 8-slot pinned staging ring for 4-bit NVMe->VRAM ADAPT_FETCH promotions
 
@@ -583,7 +584,8 @@ private:
     void destroy_decode_graphs();
     void enqueue_mtp_body(const float* d_h_in, int M, int mtp_pos, const int32_t* d_pos_ptr,
                           float* d_h_out, bool want_logits, bool want_greedy, bool want_topk32 = false);
-    void process_mailbox_layer(int l, int M, uint32_t seq);
+    void process_mailbox_layer(int l, int M, uint32_t seq,
+                               const int* pf_eids = nullptr, int n_pf_eids = 0);
     void run_moe_layer_hybrid(int l, int M);
     void run_moe_layer_prefill_dma(int l, int M);
     void run_moe_cold_dma_gpu(const uint8_t* const* cold_ptrs, const int32_t* cold_offsets,

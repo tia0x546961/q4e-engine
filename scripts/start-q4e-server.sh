@@ -9,9 +9,15 @@ ENGINE_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 source "${ENGINE_DIR}/scripts/env.sh"
 
 # Available packs (override via Q4E_PACK=...):
-#   - packs/qwen4-35b-a3b-ud-iq4_xs    (DEFAULT: lossless target KL, 2503-2594 hot experts, ~96-117 tok/s)
-#   - packs/qwen4-35b-a3b-nvfp4-head   (opt-in: NVFP4 output.weight only, +71 hot experts, ~96 tok/s, meanKL=0.043)
-#   - packs/qwen4-35b-a3b-nvfp4-dense  (opt-in speed pack: NVFP4 40-layer dense, +322 hot experts, ~100-106 tok/s CODE/STEM)
+#   - packs/qwen4-35b-a3b-ud-iq4_xs    (DEFAULT: lossless KL, Tier-A dedup ~12.6 GiB Cold RAM, ~96-117 tok/s)
+#   - packs/qwen4-35b-a3b-mixed-q5     (opt-in: native BF16->NVFP4 head + Q5_K/Q6_K dense + pre-fused FP32 LoRA, -430 MB VRAM)
+#   - packs/qwen4-35b-a3b-mixed-q6     (opt-in: native BF16->NVFP4 head + Q6_K dense + pre-fused FP32 LoRA, -347 MB VRAM)
+#   - packs/qwen4-35b-a3b-nvfp4-head   (opt-in: NVFP4 output.weight only, +71 hot experts)
+#   - packs/qwen4-35b-a3b-nvfp4-dense  (opt-in: NVFP4 40-layer dense, +322 hot experts)
+# Runtime env overrides:
+#   - Q4E_VRAM_KV=65536 (or 98304) for long-context 64K+ in-VRAM KV + FP16 prefill borrow
+#   - Q4E_XLAYER_PF=1 for low-power DFlash-only scalar L3 cold-expert prefetch (Q4E_XLAYER_PF_THREADS=3)
+#   - Q4E_FULL_RAM_MIRROR=1 to disable default Tier-A dedup and load full 16.25 GiB 4-bit RAM mirror
 PACK_DIR="${Q4E_PACK:-${ENGINE_DIR}/packs/qwen4-35b-a3b-ud-iq4_xs}"
 HOST="${Q4E_HOST:-127.0.0.1}"
 PORT="${Q4E_PORT:-8080}"
