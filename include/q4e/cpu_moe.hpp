@@ -44,6 +44,16 @@ void vec_dot_q4_k_pair_avx512(const uint8_t* qs0, const MetaQ4_K* meta0,
                               const uint8_t* qs1, const MetaQ4_K* meta1,
                               const BlockQ8_32* x, int k, float& out0, float& out1);
 
+// Fused dual-row multi-token (nt = 1..4) AVX-512 VNNI dot products (loads x[0..nt-1] ONCE for 2 rows!)
+void vec_dot_iq4_xs_pair_ntok_avx512(const uint8_t* qs0, const MetaIQ4_XS* meta0,
+                                     const uint8_t* qs1, const MetaIQ4_XS* meta1,
+                                     const BlockQ8_32* const* xs, int nt, int k,
+                                     float* out0, float* out1);
+void vec_dot_q4_k_pair_ntok_avx512(const uint8_t* qs0, const MetaQ4_K* meta0,
+                                   const uint8_t* qs1, const MetaQ4_K* meta1,
+                                   const BlockQ8_32* const* xs, int nt, int k,
+                                   float* out0, float* out1);
+
 // One cold expert execution task (supports M=1..12 tokens sharing the same expert!)
 struct ColdExpertJob {
     const uint8_t* expert_blob;
@@ -158,6 +168,8 @@ private:
     float* cur_y_out_ = nullptr;
     uint16_t* cur_y_out_f16_ = nullptr;
     bool async_active_ = false;
+    bool gu_fuse_q8_ = false;
+    int  gu_split_[MAX_THREADS + 1] = {};
 
     static constexpr int PF_MAX_BLOBS = 6;
     const uint8_t*           pf_ptr_[PF_MAX_BLOBS] = {};
