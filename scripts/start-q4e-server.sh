@@ -9,20 +9,20 @@ ENGINE_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 source "${ENGINE_DIR}/scripts/env.sh"
 
 # Available packs (override via Q4E_PACK=...):
-#   - packs/qwen4-35b-a3b-ud-iq4_xs    (DEFAULT: lossless KL, full 16.25 GiB 4-bit RAM mirror, ~96-117 tok/s)
+#   - packs/qwen4-35b-a3b-mixed-q6     (DEFAULT: native BF16->NVFP4 head + Q6_K dense + pre-fused FP32 LoRA, -347 MB VRAM, PASS KL 0.039, 103.5 t/s short / 85.1 t/s @ 64K)
+#   - packs/qwen4-35b-a3b-ud-iq4_xs    (opt-in strict-lossless KL 0.022, 101.0 t/s @ 32K / 74.9 t/s @ 64K)
 #   - packs/qwen4-35b-a3b-mixed-q5     (opt-in: native BF16->NVFP4 head + Q5_K/Q6_K dense + pre-fused FP32 LoRA, -430 MB VRAM)
-#   - packs/qwen4-35b-a3b-mixed-q6     (opt-in: native BF16->NVFP4 head + Q6_K dense + pre-fused FP32 LoRA, -347 MB VRAM)
 #   - packs/qwen4-35b-a3b-nvfp4-head   (opt-in: NVFP4 output.weight only, +71 hot experts)
 #   - packs/qwen4-35b-a3b-nvfp4-dense  (opt-in: NVFP4 40-layer dense, +322 hot experts)
 # Runtime env overrides:
-#   - Q4E_VRAM_KV=65536 (or 98304) for long-context 64K+ in-VRAM KV + FP16 prefill borrow
-#   - Q4E_XLAYER_PF=1 for low-power DFlash-only scalar L3 cold-expert prefetch (Q4E_XLAYER_PF_THREADS=3)
-#   - Q4E_TIER_A_DEDUP=1 (opt-in for low-RAM hosts) to freeze Tier-A in VRAM and save ~3.6 GiB DDR5 (~12.6 GiB Cold RAM; Q4E_FULL_RAM_MIRROR=1 overrides back to full RAM)
-PACK_DIR="${Q4E_PACK:-${ENGINE_DIR}/packs/qwen4-35b-a3b-ud-iq4_xs}"
+#   - Q4E_VRAM_KV=65536 (DEFAULT: zero PCIe KV spill up to 64K + FP16 prefill borrow; override e.g. 32768 or 98304)
+#   - Q4E_XLAYER_PF=1 (opt-in low-power DFlash-only scalar L3 cold-expert prefetch; default off)
+#   - Q4E_TIER_A_DEDUP=1 (opt-in for low-RAM hosts: freeze Tier-A in VRAM to save ~3.6-3.9 GiB DDR5; default full 16.25 GiB pinned RAM mirror for max dynamic-hot hit rate)
+PACK_DIR="${Q4E_PACK:-${ENGINE_DIR}/packs/qwen4-35b-a3b-mixed-q6}"
 HOST="${Q4E_HOST:-127.0.0.1}"
 PORT="${Q4E_PORT:-8080}"
 CTX="${Q4E_CTX:-262144}"
-VRAM_KV="${Q4E_VRAM_KV:-32768}"
+VRAM_KV="${Q4E_VRAM_KV:-65536}"
 KV_FLAG="${Q4E_KV_FLAG:---kv-q4}"
 HOT_MB="${Q4E_HOT_MB:-5200}"
 THREADS="${Q4E_THREADS:-8}"
