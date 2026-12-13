@@ -1,4 +1,5 @@
 #include "q4e/ggml_quants.hpp"
+#include "q4e/gguf.hpp"
 #include "q4e/json.hpp"
 #include "q4e/pack_format.hpp"
 
@@ -70,7 +71,61 @@ void pwrite_exact(int fd, const void* buf, size_t nbytes, uint64_t offset) {
     }
 }
 
-enum class PackMode { Full, Sweetspot, SweetspotHead, Head, HeadShexp };
+enum class PackMode { Full, Sweetspot, SweetspotHead, Head, HeadShexp, MixedQ5, MixedQ6 };
+
+bool is_mixed_mode(PackMode mode) {
+    return mode == PackMode::MixedQ5 || mode == PackMode::MixedQ6;
+}
+
+std::string_view block_suffix(const std::string& name) {
+    if (name.rfind("blk.", 0) != 0) return {};
+    size_t dot = name.find('.', 4);
+    if (dot == std::string::npos) return {};
+    return std::string_view(name).substr(dot + 1);
+}
+
+bool is_dense_lora_target(const std::string& name) {
+    std::string_view sfx = block_suffix(name);
+    return sfx == "ssm_out.weight" ||
+           sfx == "attn_output.weight" ||
+           sfx == "ffn_down_shexp.weight";
+}
+
+// Determine target dtype and raw-passthrough policy for mixed-q5 / mixed-q6 modes:
+//   - output.weight                                      -> NVFP4 (-123.2 MB)
+//   - ssm_out, attn_q, attn_output, ffn_*_shexp          -> Q5_K (mixed-q5) or Q6_K (mixed-q6)
+//   - hc_*_down_inject, attn_k, attn_v, ple_key, ple_val -> Q6_K (-71.1 MB)
+//   - attn_qkv_gate (imatrix Q5_K), hc_*_up (imatrix Q6_K) & all small F32/F16/BF16/Q8_0 -> raw passthrough!
+q4e::DType choose_mixed_target_dtype(const std::string& name, const q4e::PackedTensorDesc& d,
+                                     PackMode mode, bool& out_passthrough) {
+    if (d.ndim >= 2 && (d.dims[0] % 256) == 0) {
+        if (name == "output.weight") {
+            out_passthrough = false;
+            return q4e::DType::NVFP4;
+        }
+        std::string_view sfx = block_suffix(name);
+        if (sfx == "ssm_out.weight" ||
+            sfx == "attn_q.weight" ||
+            sfx == "attn_output.weight" ||
+            sfx == "ffn_gate_shexp.weight" ||
+            sfx == "ffn_up_shexp.weight" ||
+            sfx == "ffn_down_shexp.weight") {
+            out_passthrough = false;
+            return (mode == PackMode::MixedQ5) ? q4e::DType::Q5_K : q4e::DType::Q6_K;
+        }
+        if (sfx == "hc_attn_down_inject.weight" ||
+            sfx == "hc_ffn_down_inject.weight" ||
+            sfx == "attn_k.weight" ||
+            sfx == "attn_v.weight" ||
+            sfx == "ple_key.weight" ||
+            sfx == "ple_value.weight") {
+            out_passthrough = false;
+            return q4e::DType::Q6_K;
+        }
+    }
+    out_passthrough = true;
+    return d.dtype;
+}
 
 // Heavy projections converted to NVFP4 in Sweetspot mode (saves ~530 MB VRAM while keeping
 // sensitive Hyper-Connection low-rank gates, router, ssm_beta_alpha, and lm_head in 1st-gen Q8_0/F32!)
@@ -464,6 +519,70 @@ double compute_cosine_sim(const float* a, const float* b, size_t n) {
     return dot / (std::sqrt(na) * std::sqrt(nb) + 1e-30);
 }
 
+void apply_fp32_lora(const q4e::GgufArchive& lora_gguf, float lora_alpha, float lora_scale,
+                     const std::string& weight_name, float* w_fp32, uint64_t rows, uint64_t cols,
+                     int n_threads) {
+    const auto& ta = lora_gguf.tensor(weight_name + ".lora_a");
+    const auto& tb = lora_gguf.tensor(weight_name + ".lora_b");
+    if (ta.dims.size() != 2 || tb.dims.size() != 2) {
+        throw std::runtime_error("LoRA tensor ndim != 2 for " + weight_name);
+    }
+    // GGUF dims order matches fuse_lora_q8_0_kernel:
+    //   lora_a: dims=[K, rank] -> row-major [rank, K], A[r * K + col]
+    //   lora_b: dims=[rank, N] -> row-major [N, rank], B[row * rank + r]
+    if (ta.dims[0] != cols || tb.dims[1] != rows || ta.dims[1] != tb.dims[0]) {
+        throw std::runtime_error(
+            "LoRA dim mismatch for " + weight_name +
+            ": W=[" + std::to_string(cols) + "," + std::to_string(rows) + "]" +
+            " A=[" + std::to_string(ta.dims[0]) + "," + std::to_string(ta.dims[1]) + "]" +
+            " B=[" + std::to_string(tb.dims[0]) + "," + std::to_string(tb.dims[1]) + "]");
+    }
+    auto check_float_dt = [&](q4e::DType dt, const std::string& tname) {
+        if (dt != q4e::DType::F32 && dt != q4e::DType::F16 && dt != q4e::DType::BF16) {
+            throw std::runtime_error("Unsupported LoRA dtype " + std::string(q4e::dtype_name(dt)) + " for " + tname);
+        }
+    };
+    check_float_dt(ta.dtype, ta.name);
+    check_float_dt(tb.dtype, tb.name);
+
+    const uint64_t rank = ta.dims[1];
+    if (rank == 0 || lora_scale == 0.0f) return;
+
+    const float alpha_factor = (lora_alpha > 0.0f) ? (lora_alpha / (float)rank) : 1.0f;
+    const float eff_scale    = lora_scale * alpha_factor;
+
+    std::vector<uint8_t> raw_a(ta.nbytes), raw_b(tb.nbytes);
+    lora_gguf.read_tensor_bytes(ta, 0, raw_a.data(), ta.nbytes);
+    lora_gguf.read_tensor_bytes(tb, 0, raw_b.data(), tb.nbytes);
+
+    std::vector<float> A((size_t)rank * (size_t)cols);
+    std::vector<float> B((size_t)rows * (size_t)rank);
+    q4e::dequant_row(ta.dtype, raw_a.data(), A.data(), A.size());
+    q4e::dequant_row(tb.dtype, raw_b.data(), B.data(), B.size());
+
+    int nt = std::max(1, std::min<int>(n_threads, (int)rows));
+    std::vector<std::thread> ths;
+    uint64_t per = (rows + (uint64_t)nt - 1) / (uint64_t)nt;
+    for (int t = 0; t < nt; ++t) {
+        uint64_t r0 = (uint64_t)t * per;
+        uint64_t r1 = std::min(rows, r0 + per);
+        if (r0 >= r1) continue;
+        ths.emplace_back([&, r0, r1]() {
+            for (uint64_t row = r0; row < r1; ++row) {
+                float* wrow = w_fp32 + row * cols;
+                for (uint64_t r = 0; r < rank; ++r) {
+                    const float bv = eff_scale * B[row * rank + r];
+                    const float* arow = A.data() + r * cols;
+                    for (uint64_t col = 0; col < cols; ++col) {
+                        wrow[col] += bv * arow[col];
+                    }
+                }
+            }
+        });
+    }
+    for (auto& th : ths) th.join();
+}
+
 void encode_fp32_rows(q4e::DType dst_dt, const float* src_fp32, uint8_t* dst_bytes,
                       uint64_t rows, uint64_t cols, int n_threads,
                       double& out_sq_err, double& out_sq_ref) {
@@ -472,13 +591,16 @@ void encode_fp32_rows(q4e::DType dst_dt, const float* src_fp32, uint8_t* dst_byt
     std::vector<double> thr_err(nt, 0.0), thr_ref(nt, 0.0);
     std::vector<std::thread> threads;
     uint64_t per = (rows + (uint64_t)nt - 1) / (uint64_t)nt;
+    const bool track_rmse = (dst_dt == q4e::DType::NVFP4 ||
+                             dst_dt == q4e::DType::Q5_K  ||
+                             dst_dt == q4e::DType::Q6_K);
 
     for (int t = 0; t < nt; ++t) {
         uint64_t r0 = (uint64_t)t * per;
         uint64_t r1 = std::min(rows, r0 + per);
         if (r0 >= r1) continue;
         threads.emplace_back([&, t, r0, r1]() {
-            std::vector<float> rec(cols);
+            std::vector<float> rec(track_rmse ? cols : 0);
             double le = 0.0, lr = 0.0;
             for (uint64_t r = r0; r < r1; ++r) {
                 const float* srow = src_fp32 + r * cols;
@@ -486,28 +608,30 @@ void encode_fp32_rows(q4e::DType dst_dt, const float* src_fp32, uint8_t* dst_byt
                 if (dst_dt == q4e::DType::NVFP4) {
                     q4e::quantize_row_nvfp4(srow, drow, (int64_t)cols);
                     q4e::dequant_row_nvfp4(drow, rec.data(), (int64_t)cols);
+                } else if (dst_dt == q4e::DType::Q5_K) {
+                    q4e::quantize_row_q5_k(srow, drow, (int64_t)cols);
+                    q4e::dequant_row_q5_k(drow, rec.data(), cols);
+                } else if (dst_dt == q4e::DType::Q6_K) {
+                    q4e::quantize_row_q6_k(srow, drow, (int64_t)cols);
+                    q4e::dequant_row_q6_k(drow, rec.data(), cols);
                 } else if (dst_dt == q4e::DType::Q8_0) {
                     q4e::quantize_row_q8_0(srow, drow, (int64_t)cols);
-                    q4e::dequant_row_q8_0(drow, rec.data(), cols);
                 } else if (dst_dt == q4e::DType::F32) {
                     std::memcpy(drow, srow, cols * sizeof(float));
-                    std::memcpy(rec.data(), srow, cols * sizeof(float));
                 } else if (dst_dt == q4e::DType::BF16) {
                     uint16_t* u = reinterpret_cast<uint16_t*>(drow);
                     for (uint64_t c = 0; c < cols; ++c) {
                         u[c] = q4e::fp32_to_bf16(srow[c]);
-                        rec[c] = q4e::bf16_to_fp32(u[c]);
                     }
                 } else if (dst_dt == q4e::DType::F16) {
                     uint16_t* u = reinterpret_cast<uint16_t*>(drow);
                     for (uint64_t c = 0; c < cols; ++c) {
                         u[c] = q4e::fp32_to_fp16(srow[c]);
-                        rec[c] = q4e::fp16_to_fp32(u[c]);
                     }
                 } else {
-                    throw std::runtime_error("Unsupported target encode dtype");
+                    throw std::runtime_error("Unsupported target encode dtype: " + std::string(q4e::dtype_name(dst_dt)));
                 }
-                if (dst_dt == q4e::DType::NVFP4) {
+                if (track_rmse) {
                     for (uint64_t c = 0; c < cols; ++c) {
                         double diff = (double)srow[c] - (double)rec[c];
                         le += diff * diff;
@@ -531,8 +655,10 @@ void encode_fp32_rows(q4e::DType dst_dt, const float* src_fp32, uint8_t* dst_byt
 int main(int argc, char** argv) {
     if (argc < 3) {
         std::fprintf(stderr,
-                     "Usage: %s <src_pack_dir> <dst_pack_dir> [--threads N] [--mode sweetspot|full|head|head-shexp] "
-                     "[--hf-bf16 <bf16_dense_only.safetensors>] [--head-q8]\n",
+                     "Usage: %s <src_pack_dir> <dst_pack_dir> [--threads N] "
+                     "[--mode sweetspot|sweetspot-head|full|head|head-shexp|mixed-q5|mixed-q6] "
+                     "[--hf-bf16 <bf16_dense_only.safetensors>] [--head-q8] "
+                     "[--fuse-lora <lora.gguf>] [--lora-scale <float>]\n",
                      argv[0]);
         return 1;
     }
@@ -542,6 +668,8 @@ int main(int argc, char** argv) {
     PackMode mode = PackMode::Sweetspot;
     std::string hf_bf16_path;
     bool upgrade_head_q8 = false;
+    std::string fuse_lora_path;
+    float lora_scale = 1.0f;
 
     for (int i = 3; i < argc; ++i) {
         std::string arg = argv[i];
@@ -554,14 +682,22 @@ int main(int argc, char** argv) {
             else if (m == "sweetspot-head") mode = PackMode::SweetspotHead;
             else if (m == "head") mode = PackMode::Head;
             else if (m == "head-shexp") mode = PackMode::HeadShexp;
+            else if (m == "mixed-q5") mode = PackMode::MixedQ5;
+            else if (m == "mixed-q6") mode = PackMode::MixedQ6;
             else {
-                std::fprintf(stderr, "Unknown --mode '%s' (expected sweetspot|sweetspot-head|full|head|head-shexp)\n", m.c_str());
+                std::fprintf(stderr,
+                             "Unknown --mode '%s' (expected sweetspot|sweetspot-head|full|head|head-shexp|mixed-q5|mixed-q6)\n",
+                             m.c_str());
                 return 1;
             }
         } else if (arg == "--hf-bf16" && i + 1 < argc) {
             hf_bf16_path = argv[++i];
         } else if (arg == "--head-q8") {
             upgrade_head_q8 = true;
+        } else if (arg == "--fuse-lora" && i + 1 < argc) {
+            fuse_lora_path = argv[++i];
+        } else if (arg == "--lora-scale" && i + 1 < argc) {
+            lora_scale = std::strtof(argv[++i], nullptr);
         }
     }
 
@@ -572,6 +708,16 @@ int main(int argc, char** argv) {
         if (!hf_bf16_path.empty()) {
             std::printf("[nvfp4-pack] Mapping 1st-generation native BF16 source: %s\n", hf_bf16_path.c_str());
             hf.open(hf_bf16_path);
+        }
+        q4e::GgufArchive lora_gguf;
+        bool has_lora_file = false;
+        float lora_alpha = -1.0f;
+        if (!fuse_lora_path.empty()) {
+            lora_gguf.open(fuse_lora_path);
+            lora_alpha = lora_gguf.get_f32("adapter.lora.alpha", -1.0f);
+            has_lora_file = true;
+            std::printf("[nvfp4-pack] FP32 pre-quant LoRA merge enabled: %s (alpha=%.2f, scale=%.4f)\n",
+                        fuse_lora_path.c_str(), lora_alpha, lora_scale);
         }
 
         fs::create_directories(dst_dir);
@@ -587,8 +733,11 @@ int main(int argc, char** argv) {
 
         std::vector<q4e::PackedTensorDesc> new_dense = idx.dense_tensors;
         uint64_t src_bytes = 0, dst_bytes = 0;
-        int n_nvfp4 = 0, n_hf_upgraded = 0;
-        double sum_sq_err = 0.0, sum_sq_ref = 0.0;
+        int n_nvfp4 = 0, n_q5k = 0, n_q6k = 0, n_hf_upgraded = 0, n_passthrough = 0, n_lora_fused = 0;
+        int n_cos_checked = 0;
+        double sq_err_nvfp4 = 0.0, sq_ref_nvfp4 = 0.0;
+        double sq_err_q5k   = 0.0, sq_ref_q5k   = 0.0;
+        double sq_err_q6k   = 0.0, sq_ref_q6k   = 0.0;
         double min_cos = 1.0;
         std::string min_cos_name;
 
@@ -606,22 +755,39 @@ int main(int argc, char** argv) {
             for (uint32_t k = 1; k < d.ndim; ++k) rows *= d.dims[k];
             const size_t total_elems = (size_t)rows * (size_t)cols;
 
-            const bool to_nvfp4 = should_convert_to_nvfp4(d.name, d, mode);
-            q4e::DType target_dt = to_nvfp4
-                ? q4e::DType::NVFP4
-                : (hf.is_open() ? choose_non_nvfp4_dtype_from_bf16(d.name, d.dtype, upgrade_head_q8) : d.dtype);
+            const bool has_lora = has_lora_file && is_dense_lora_target(d.name) &&
+                                  lora_gguf.has_tensor(d.name + ".lora_a") &&
+                                  lora_gguf.has_tensor(d.name + ".lora_b");
+
+            q4e::DType target_dt = d.dtype;
+            bool raw_passthrough = false;
+            bool to_nvfp4 = false;
+
+            if (is_mixed_mode(mode)) {
+                target_dt = choose_mixed_target_dtype(d.name, d, mode, raw_passthrough);
+                if (has_lora) raw_passthrough = false;
+                to_nvfp4 = (target_dt == q4e::DType::NVFP4);
+            } else {
+                to_nvfp4 = should_convert_to_nvfp4(d.name, d, mode);
+                target_dt = to_nvfp4
+                    ? q4e::DType::NVFP4
+                    : (hf.is_open() ? choose_non_nvfp4_dtype_from_bf16(d.name, d.dtype, upgrade_head_q8) : d.dtype);
+                raw_passthrough = (!hf.is_open() && !to_nvfp4 && !has_lora);
+            }
 
             out_off = q4e::align_up(out_off);
 
-            // Fast raw passthrough ONLY when neither converting to NVFP4 nor re-encoding from native BF16
-            if (!hf.is_open() && !to_nvfp4) {
+            // Fast raw passthrough when neither re-encoding nor fusing LoRA
+            if (raw_passthrough) {
                 d.offset = out_off;
                 pwrite_exact(fd_dst, src_buf.data(), d.nbytes, out_off);
                 out_off += d.nbytes;
                 dst_bytes += d.nbytes;
+                n_passthrough++;
                 continue;
             }
-            if (hf.is_open() && !to_nvfp4 && d.name == "output.weight" && target_dt == d.dtype) {
+            if (!is_mixed_mode(mode) && hf.is_open() && !to_nvfp4 && !has_lora &&
+                d.name == "output.weight" && target_dt == d.dtype) {
                 // Verify lm_head cosine similarity on first 512 rows, then keep lossless Q6_K if not converting head
                 hf.extract_q4e_fp32(d.name, hf_fp32, total_elems);
                 const size_t chk_rows = std::min<size_t>(rows, 512);
@@ -635,10 +801,12 @@ int main(int argc, char** argv) {
                     throw std::runtime_error("Cosine guard FAILED on " + d.name + ": cos=" + std::to_string(c));
                 }
                 if (c < min_cos) { min_cos = c; min_cos_name = d.name; }
+                n_cos_checked++;
                 d.offset = out_off;
                 pwrite_exact(fd_dst, src_buf.data(), d.nbytes, out_off);
                 out_off += d.nbytes;
                 dst_bytes += d.nbytes;
+                n_passthrough++;
                 continue;
             }
 
@@ -646,7 +814,7 @@ int main(int argc, char** argv) {
                 if (!hf.extract_q4e_fp32(d.name, hf_fp32, total_elems)) {
                     throw std::runtime_error("No HF BF16 mapping rule for dense tensor: " + d.name);
                 }
-                // Mandatory cosine similarity guard (> 0.995) against local ud-iq4_xs dequantized tensor!
+                // Mandatory cosine similarity guard (> 0.995) BEFORE adding LoRA delta so mapping bugs are always caught!
                 const size_t chk_rows = (d.name == "output.weight") ? std::min<size_t>(rows, 1024) : (size_t)rows;
                 ref_fp32.resize(chk_rows * cols);
                 size_t srb = q4e::dtype_row_bytes(d.dtype, cols);
@@ -669,6 +837,7 @@ int main(int argc, char** argv) {
                     throw std::runtime_error("FATAL Cosine Guard (<0.995) on " + d.name + ": cos=" + std::to_string(c));
                 }
                 if (c < min_cos) { min_cos = c; min_cos_name = d.name; }
+                n_cos_checked++;
             } else {
                 hf_fp32.resize(total_elems);
                 size_t srb = q4e::dtype_row_bytes(d.dtype, cols);
@@ -677,9 +846,28 @@ int main(int argc, char** argv) {
                 }
             }
 
+            // Merge dense LoRA delta (eff_scale * B @ A) in FP32 BEFORE quantization!
+            if (has_lora) {
+                apply_fp32_lora(lora_gguf, lora_alpha, lora_scale, d.name, hf_fp32.data(), rows, cols, n_threads);
+                n_lora_fused++;
+            }
+
             size_t dst_row_b = q4e::dtype_row_bytes(target_dt, cols);
             std::vector<uint8_t> dst_buf(rows * dst_row_b);
-            encode_fp32_rows(target_dt, hf_fp32.data(), dst_buf.data(), rows, cols, n_threads, sum_sq_err, sum_sq_ref);
+            double t_err = 0.0, t_ref = 0.0;
+            encode_fp32_rows(target_dt, hf_fp32.data(), dst_buf.data(), rows, cols, n_threads, t_err, t_ref);
+            if (target_dt == q4e::DType::NVFP4) {
+                sq_err_nvfp4 += t_err; sq_ref_nvfp4 += t_ref;
+                n_nvfp4++;
+            } else if (target_dt == q4e::DType::Q5_K) {
+                sq_err_q5k += t_err; sq_ref_q5k += t_ref;
+                n_q5k++;
+            } else if (target_dt == q4e::DType::Q6_K) {
+                sq_err_q6k += t_err; sq_ref_q6k += t_ref;
+                n_q6k++;
+            } else if (hf.is_open() || has_lora) {
+                n_hf_upgraded++;
+            }
 
             d.dtype  = target_dt;
             d.offset = out_off;
@@ -687,12 +875,23 @@ int main(int argc, char** argv) {
             pwrite_exact(fd_dst, dst_buf.data(), dst_buf.size(), out_off);
             out_off += d.nbytes;
             dst_bytes += d.nbytes;
-            if (to_nvfp4) n_nvfp4++;
-            else if (hf.is_open()) n_hf_upgraded++;
         }
 
         ::close(fd_src);
         ::close(fd_dst);
+
+        // Write (or clear) dense_lora_fused.txt contract for Qwen4Engine auto-skip
+        fs::path lora_marker = fs::path(dst_dir) / "dense_lora_fused.txt";
+        if (n_lora_fused > 0) {
+            std::string lora_base = fs::path(fuse_lora_path).filename().string();
+            char scale_buf[64];
+            std::snprintf(scale_buf, sizeof(scale_buf), "%.6f", lora_scale);
+            std::ofstream mf(lora_marker, std::ios::binary | std::ios::trunc);
+            if (!mf) throw std::runtime_error("Cannot write " + lora_marker.string());
+            mf << lora_base << "\n" << scale_buf << "\n";
+        } else if (fs::exists(lora_marker)) {
+            fs::remove(lora_marker);
+        }
 
         // Write index.q4e (identical schema to src/packer.cpp)
         {
@@ -765,16 +964,26 @@ int main(int argc, char** argv) {
         }
 
         auto t1 = std::chrono::high_resolution_clock::now();
-        double rel_rmse = (sum_sq_ref > 0.0) ? std::sqrt(sum_sq_err / sum_sq_ref) : 0.0;
-        std::printf("[nvfp4-pack] Converted %d NVFP4 + %d BF16->Q8/F32 tensors (out of %zu) in %.2f s\n",
-                    n_nvfp4, n_hf_upgraded, new_dense.size(), std::chrono::duration<double>(t1 - t0).count());
-        if (hf.is_open()) {
-            std::printf("[nvfp4-pack] All 760 tensors passed cos_sim > 0.995 guard! Min cos_sim = %.6f (%s)\n",
-                        min_cos, min_cos_name.c_str());
+        double rel_nvfp4 = (sq_ref_nvfp4 > 0.0) ? std::sqrt(sq_err_nvfp4 / sq_ref_nvfp4) : 0.0;
+        double rel_q5k   = (sq_ref_q5k   > 0.0) ? std::sqrt(sq_err_q5k   / sq_ref_q5k)   : 0.0;
+        double rel_q6k   = (sq_ref_q6k   > 0.0) ? std::sqrt(sq_err_q6k   / sq_ref_q6k)   : 0.0;
+        std::printf("[nvfp4-pack] Converted %d NVFP4 + %d Q5_K + %d Q6_K + %d Q8/F32 + %d passthrough (out of %zu) in %.2f s\n",
+                    n_nvfp4, n_q5k, n_q6k, n_hf_upgraded, n_passthrough, new_dense.size(),
+                    std::chrono::duration<double>(t1 - t0).count());
+        if (n_lora_fused > 0) {
+            std::printf("[nvfp4-pack] Pre-fused %d dense LoRA tensors in FP32 -> wrote %s\n",
+                        n_lora_fused, lora_marker.c_str());
         }
-        std::printf("[nvfp4-pack] dense.q4e: %.2f MB -> %.2f MB (saved %.2f MB) | NVFP4 1st-Gen RelRMSE = %.4f%%\n",
-                    src_bytes / 1e6, dst_bytes / 1e6, (double)((int64_t)src_bytes - (int64_t)dst_bytes) / 1e6,
-                    100.0 * rel_rmse);
+        if (hf.is_open() && n_cos_checked > 0) {
+            std::printf("[nvfp4-pack] All %d re-encoded tensors passed cos_sim > 0.995 guard! Min cos_sim = %.6f (%s)\n",
+                        n_cos_checked, min_cos, min_cos_name.c_str());
+        }
+        std::printf("[nvfp4-pack] dense.q4e: %.2f MB -> %.2f MB (saved %.2f MB)",
+                    src_bytes / 1e6, dst_bytes / 1e6, (double)((int64_t)src_bytes - (int64_t)dst_bytes) / 1e6);
+        if (n_nvfp4 > 0) std::printf(" | NVFP4 RelRMSE=%.4f%%", 100.0 * rel_nvfp4);
+        if (n_q5k   > 0) std::printf(" | Q5_K RelRMSE=%.4f%%",  100.0 * rel_q5k);
+        if (n_q6k   > 0) std::printf(" | Q6_K RelRMSE=%.4f%%",  100.0 * rel_q6k);
+        std::printf("\n");
     } catch (const std::exception& e) {
         std::fprintf(stderr, "ERROR: %s\n", e.what());
         return 1;

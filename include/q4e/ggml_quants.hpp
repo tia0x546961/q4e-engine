@@ -5,7 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#if defined(__F16C__) && !defined(__CUDA_ARCH__)
+#if (defined(__F16C__) || defined(__AVX512F__)) && !defined(__CUDA_ARCH__)
 #include <immintrin.h>
 #endif
 
@@ -238,6 +238,473 @@ inline size_t quantize_row_q8_0(const float* src, void* dst, int64_t k) {
         }
     }
     return (size_t)nb * sizeof(BlockQ8_0);
+}
+
+namespace detail {
+#if defined(__AVX512F__) && !defined(__CUDA_ARCH__)
+inline void transpose_16x16_ps(const float* src, __m512 col[16]) {
+    __m512 t[16], u[16], v[16];
+    for (int k = 0; k < 8; ++k) {
+        __m512 r0 = _mm512_loadu_ps(src + (2 * k + 0) * 16);
+        __m512 r1 = _mm512_loadu_ps(src + (2 * k + 1) * 16);
+        t[2 * k + 0] = _mm512_unpacklo_ps(r0, r1);
+        t[2 * k + 1] = _mm512_unpackhi_ps(r0, r1);
+    }
+    for (int g = 0; g < 16; g += 4) {
+        u[g + 0] = _mm512_shuffle_ps(t[g + 0], t[g + 2], 0x44);
+        u[g + 1] = _mm512_shuffle_ps(t[g + 0], t[g + 2], 0xEE);
+        u[g + 2] = _mm512_shuffle_ps(t[g + 1], t[g + 3], 0x44);
+        u[g + 3] = _mm512_shuffle_ps(t[g + 1], t[g + 3], 0xEE);
+    }
+    for (int o = 0; o < 4; ++o) {
+        v[0  + o] = _mm512_shuffle_f32x4(u[0 + o], u[4  + o], 0x88);
+        v[4  + o] = _mm512_shuffle_f32x4(u[0 + o], u[4  + o], 0xDD);
+        v[8  + o] = _mm512_shuffle_f32x4(u[8 + o], u[12 + o], 0x88);
+        v[12 + o] = _mm512_shuffle_f32x4(u[8 + o], u[12 + o], 0xDD);
+    }
+    for (int o = 0; o < 4; ++o) {
+        col[0  + o] = _mm512_shuffle_f32x4(v[0 + o], v[8  + o], 0x88);
+        col[8  + o] = _mm512_shuffle_f32x4(v[0 + o], v[8  + o], 0xDD);
+        col[4  + o] = _mm512_shuffle_f32x4(v[4 + o], v[12 + o], 0x88);
+        col[12 + o] = _mm512_shuffle_f32x4(v[4 + o], v[12 + o], 0xDD);
+    }
+}
+#endif
+} // namespace detail
+
+// MSE-optimal Q5_K row quantizer (256-elem superblock, 8x32 sub-blocks, bit-exact with BlockQ5_K / dequant_row_q5_k)
+inline size_t quantize_row_q5_k(const float* src, void* dst, int64_t k) {
+    static constexpr float SYM_CLIPS[8] = {1.02f, 1.00f, 0.96f, 0.92f, 0.88f, 0.83f, 0.78f, 0.72f};
+    static constexpr float ONE_CLIPS[3] = {0.92f, 0.84f, 0.74f};
+
+    auto* out = static_cast<BlockQ5_K*>(dst);
+    const int64_t nb = k / 256;
+
+    for (int64_t b = 0; b < nb; ++b) {
+        const float* w256 = src + b * 256;
+        float scales_f[8];
+        float mins_f[8];
+        float max_scale = 0.0f;
+        float max_min   = 0.0f;
+
+        for (int s = 0; s < 8; ++s) {
+            const float* ws = w256 + s * 32;
+            float xmin = ws[0], xmax = ws[0];
+            double sum_x = 0.0;
+            for (int j = 0; j < 32; ++j) {
+                float v = ws[j];
+                if (v < xmin) xmin = v;
+                if (v > xmax) xmax = v;
+                sum_x += (double)v;
+            }
+            if (xmin > 0.0f) xmin = 0.0f;
+            float span = xmax - xmin;
+            if (!(span > 0.0f)) {
+                scales_f[s] = 0.0f;
+                mins_f[s]   = (xmin < 0.0f) ? -xmin : 0.0f;
+                if (mins_f[s] > max_min) max_min = mins_f[s];
+                continue;
+            }
+
+            float best_sc = span * (1.0f / 31.0f);
+            float best_mn = -xmin;
+            double best_obj = 1e300;
+
+            auto eval_candidate = [&](float lo, float hi) {
+                float range = hi - lo;
+                if (!(range > 0.0f)) return;
+                float inv_step = 31.0f / range;
+                double sum_q = 0.0, sum_qq = 0.0, sum_xq = 0.0;
+                for (int j = 0; j < 32; ++j) {
+                    int q = (int)std::lrintf((ws[j] - lo) * inv_step);
+                    if (q < 0)  q = 0;
+                    if (q > 31) q = 31;
+                    double qd = (double)q;
+                    sum_q  += qd;
+                    sum_qq += qd * qd;
+                    sum_xq += (double)ws[j] * qd;
+                }
+                double det = 32.0 * sum_qq - sum_q * sum_q;
+                double sc = 0.0, mn = 0.0;
+                if (det > 1e-12) {
+                    sc = (32.0 * sum_xq - sum_q * sum_x) / det;
+                    double off = (sum_qq * sum_x - sum_q * sum_xq) / det; // -mn
+                    if (sc < 0.0) {
+                        sc = 0.0;
+                        mn = std::max(0.0, -sum_x * (1.0 / 32.0));
+                    } else if (off > 0.0) {
+                        mn = 0.0;
+                        sc = (sum_qq > 0.0) ? std::max(0.0, sum_xq / sum_qq) : 0.0;
+                    } else {
+                        mn = -off;
+                    }
+                } else {
+                    if (sum_x > 0.0 && sum_qq > 0.0) {
+                        mn = 0.0;
+                        sc = sum_xq / sum_qq;
+                    } else {
+                        sc = 0.0;
+                        mn = std::max(0.0, -sum_x * (1.0 / 32.0));
+                    }
+                }
+                // Exact SSE minus constant sum_xx
+                double obj = sc * (sc * sum_qq - 2.0 * sum_xq - 2.0 * mn * sum_q)
+                           + mn * (32.0 * mn + 2.0 * sum_x);
+                if (obj < best_obj) {
+                    best_obj = obj;
+                    best_sc  = (float)sc;
+                    best_mn  = (float)mn;
+                }
+            };
+
+            float mid  = 0.5f * (xmin + xmax);
+            float half = 0.5f * span;
+            for (float c : SYM_CLIPS) {
+                float lo = std::min(0.0f, mid - c * half);
+                float hi = mid + c * half;
+                eval_candidate(lo, hi);
+            }
+            for (float c : ONE_CLIPS) {
+                eval_candidate(xmin, xmin + c * span);
+                eval_candidate(std::min(0.0f, xmax - c * span), xmax);
+            }
+            // One coordinate-descent refinement step around best continuous (sc, mn)
+            if (best_sc > 0.0f) {
+                eval_candidate(-best_mn, 31.0f * best_sc - best_mn);
+            }
+
+            scales_f[s] = best_sc;
+            mins_f[s]   = best_mn;
+            if (best_sc > max_scale) max_scale = best_sc;
+            if (best_mn > max_min)   max_min   = best_mn;
+        }
+
+        if (!(max_scale > 0.0f) && !(max_min > 0.0f)) {
+            std::memset(&out[b], 0, sizeof(BlockQ5_K));
+            continue;
+        }
+
+        uint16_t hd  = (max_scale > 0.0f) ? fp32_to_fp16(max_scale * (1.0f / 63.0f)) : 0u;
+        uint16_t hdm = (max_min   > 0.0f) ? fp32_to_fp16(max_min   * (1.0f / 63.0f)) : 0u;
+        float d      = fp16_to_fp32(hd);
+        float dmin   = fp16_to_fp32(hdm);
+        float inv_d    = (d    > 0.0f) ? (1.0f / d)    : 0.0f;
+        float inv_dmin = (dmin > 0.0f) ? (1.0f / dmin) : 0.0f;
+
+        uint8_t sc_q[8]{};
+        uint8_t mn_q[8]{};
+        uint8_t L[256];
+
+        for (int s = 0; s < 8; ++s) {
+            const float* ws = w256 + s * 32;
+            int sc0 = (d    > 0.0f) ? std::clamp((int)std::lrintf(scales_f[s] * inv_d),    0, 63) : 0;
+            int mn0 = (dmin > 0.0f) ? std::clamp((int)std::lrintf(mins_f[s]   * inv_dmin), 0, 63) : 0;
+
+            int sc_lo = (d    > 0.0f) ? std::max(0,  sc0 - 1) : 0;
+            int sc_hi = (d    > 0.0f) ? std::min(63, sc0 + 1) : 0;
+            int mn_lo = (dmin > 0.0f) ? std::max(0,  mn0 - 1) : 0;
+            int mn_hi = (dmin > 0.0f) ? std::min(63, mn0 + 1) : 0;
+
+            int best_sq = sc0, best_mq = mn0;
+            float best_sse = 1e38f;
+            for (int sq = sc_lo; sq <= sc_hi; ++sq) {
+                float d1  = d * (float)sq;
+                float id1 = (d1 > 0.0f) ? (1.0f / d1) : 0.0f;
+                for (int mq = mn_lo; mq <= mn_hi; ++mq) {
+                    float m1 = dmin * (float)mq;
+                    float sse = 0.0f;
+                    if (d1 > 0.0f) {
+                        for (int l = 0; l < 32; ++l) {
+                            int q = (int)std::lrintf((ws[l] + m1) * id1);
+                            if (q < 0)  q = 0;
+                            if (q > 31) q = 31;
+                            float err = ws[l] - (d1 * (float)q - m1);
+                            sse += err * err;
+                        }
+                    } else {
+                        for (int l = 0; l < 32; ++l) {
+                            float err = ws[l] + m1;
+                            sse += err * err;
+                        }
+                    }
+                    if (sse < best_sse) {
+                        best_sse = sse;
+                        best_sq  = sq;
+                        best_mq  = mq;
+                    }
+                }
+            }
+
+            sc_q[s] = (uint8_t)best_sq;
+            mn_q[s] = (uint8_t)best_mq;
+            float d1  = d * (float)best_sq;
+            float m1  = dmin * (float)best_mq;
+            float id1 = (d1 > 0.0f) ? (1.0f / d1) : 0.0f;
+            for (int l = 0; l < 32; ++l) {
+                int q = (d1 > 0.0f) ? std::clamp((int)std::lrintf((ws[l] + m1) * id1), 0, 31) : 0;
+                L[s * 32 + l] = (uint8_t)q;
+            }
+        }
+
+        out[b].d    = hd;
+        out[b].dmin = hdm;
+        std::memset(out[b].scales, 0, 12);
+        for (int j = 0; j < 4; ++j) {
+            out[b].scales[j]     = (uint8_t)(sc_q[j] & 63u);
+            out[b].scales[j + 4] = (uint8_t)(mn_q[j] & 63u);
+        }
+        for (int j = 4; j < 8; ++j) {
+            out[b].scales[j + 4]  = (uint8_t)((sc_q[j] & 0x0Fu) | ((mn_q[j] & 0x0Fu) << 4));
+            out[b].scales[j - 4] |= (uint8_t)((sc_q[j] >> 4) << 6);
+            out[b].scales[j]     |= (uint8_t)((mn_q[j] >> 4) << 6);
+        }
+
+        std::memset(out[b].qh, 0, 32);
+        uint8_t u1 = 1u, u2 = 2u;
+        for (int grp = 0; grp < 4; ++grp) {
+            uint8_t* ql = out[b].qs + grp * 32;
+            const uint8_t* L0 = L + grp * 64;
+            const uint8_t* L1 = L0 + 32;
+            for (int l = 0; l < 32; ++l) {
+                uint8_t q0 = L0[l];
+                uint8_t q1 = L1[l];
+                ql[l] = (uint8_t)((q0 & 0x0Fu) | ((q1 & 0x0Fu) << 4));
+                if (q0 & 16u) out[b].qh[l] |= u1;
+                if (q1 & 16u) out[b].qh[l] |= u2;
+            }
+            u1 <<= 2;
+            u2 <<= 2;
+        }
+    }
+    return (size_t)nb * sizeof(BlockQ5_K);
+}
+
+// MSE-optimal Q6_K row quantizer (256-elem superblock, 16x16 sub-blocks, signed int8 scales,
+// bit-exact with BlockQ6_K / dequant_row_q6_k)
+inline size_t quantize_row_q6_k(const float* src, void* dst, int64_t k) {
+    auto* out = static_cast<BlockQ6_K*>(dst);
+    const int64_t nb = k / 256;
+
+#if defined(__AVX512F__) && !defined(__CUDA_ARCH__)
+    const __m512 vzero = _mm512_setzero_ps();
+    const __m512 vm32  = _mm512_set1_ps(-32.0f);
+    const __m512 vp31  = _mm512_set1_ps( 31.0f);
+    const __m512 vp32  = _mm512_set1_ps( 32.0f);
+    const __m512 vinv_n32 = _mm512_set1_ps(-1.0f / 32.0f);
+    constexpr int RND = _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC;
+#endif
+
+    for (int64_t b = 0; b < nb; ++b) {
+        const float* w256 = src + b * 256;
+        alignas(64) float scales_f[16];
+        float max_abs_sc = 0.0f;
+
+#if defined(__AVX512F__) && !defined(__CUDA_ARCH__)
+        __m512 col[16];
+        detail::transpose_16x16_ps(w256, col);
+
+        // Find signed max-abs element per sub-block across all 16 sub-blocks simultaneously
+        __m512 vamax = _mm512_abs_ps(col[0]);
+        __m512 vmaxv = col[0];
+        for (int j = 1; j < 16; ++j) {
+            __m512 va = _mm512_abs_ps(col[j]);
+            __mmask16 gt = _mm512_cmp_ps_mask(va, vamax, _CMP_GT_OQ);
+            vamax = _mm512_mask_mov_ps(vamax, gt, va);
+            vmaxv = _mm512_mask_mov_ps(vmaxv, gt, col[j]);
+        }
+        __mmask16 nz = _mm512_cmp_ps_mask(vamax, vzero, _CMP_GT_OQ);
+        if (nz == 0) {
+            std::memset(&out[b], 0, sizeof(BlockQ6_K));
+            continue;
+        }
+        // Phase-resonance fine search over [0.66 .. 1.22] step 0.02 (29 ratios)
+        __m512 vbp_inv = _mm512_maskz_div_ps(nz, _mm512_set1_ps(-32.0f), vmaxv);
+        __m512d vbest_sc_lo = _mm512_set1_pd(-1.0);
+        __m512d vbest_sc_hi = _mm512_set1_pd(-1.0);
+        __m512  vbest_step  = _mm512_mul_ps(vmaxv, vinv_n32);
+
+        auto eval_q6_vec = [&](__m512 vinv) {
+            __m512 vsxq = vzero, vsqq = vzero;
+            for (int j = 0; j < 16; ++j) {
+                __m512 vq = _mm512_roundscale_ps(_mm512_mul_ps(col[j], vinv), RND);
+                vq = _mm512_min_ps(_mm512_max_ps(vq, vm32), vp31);
+                vsxq = _mm512_fmadd_ps(col[j], vq, vsxq);
+                vsqq = _mm512_fmadd_ps(vq, vq, vsqq);
+            }
+            __m512d sxq_lo = _mm512_cvtps_pd(_mm512_castps512_ps256(vsxq));
+            __m512d sqq_lo = _mm512_cvtps_pd(_mm512_castps512_ps256(vsqq));
+            __m512d sxq_hi = _mm512_cvtps_pd(_mm512_extractf32x8_ps(vsxq, 1));
+            __m512d sqq_hi = _mm512_cvtps_pd(_mm512_extractf32x8_ps(vsqq, 1));
+            __m512d vzero_d = _mm512_setzero_pd();
+            __mmask8 ok_lo = _mm512_cmp_pd_mask(sqq_lo, vzero_d, _CMP_GT_OQ);
+            __mmask8 ok_hi = _mm512_cmp_pd_mask(sqq_hi, vzero_d, _CMP_GT_OQ);
+            __m512d st_lo  = _mm512_maskz_div_pd(ok_lo, sxq_lo, sqq_lo);
+            __m512d st_hi  = _mm512_maskz_div_pd(ok_hi, sxq_hi, sqq_hi);
+            __m512d sc_lo  = _mm512_maskz_mul_pd(ok_lo, sxq_lo, st_lo);
+            __m512d sc_hi  = _mm512_maskz_mul_pd(ok_hi, sxq_hi, st_hi);
+            __mmask8 bt_lo = _mm512_mask_cmp_pd_mask(ok_lo, sc_lo, vbest_sc_lo, _CMP_GT_OQ);
+            __mmask8 bt_hi = _mm512_mask_cmp_pd_mask(ok_hi, sc_hi, vbest_sc_hi, _CMP_GT_OQ);
+            vbest_sc_lo = _mm512_mask_mov_pd(vbest_sc_lo, bt_lo, sc_lo);
+            vbest_sc_hi = _mm512_mask_mov_pd(vbest_sc_hi, bt_hi, sc_hi);
+            __m512 vst_f = _mm512_insertf32x8(_mm512_castps256_ps512(_mm512_cvtpd_ps(st_lo)),
+                                              _mm512_cvtpd_ps(st_hi), 1);
+            __mmask16 bt_all = (__mmask16)((uint16_t)bt_lo | ((uint16_t)bt_hi << 8));
+            vbest_step = _mm512_mask_mov_ps(vbest_step, bt_all, vst_f);
+        };
+
+        for (int m = 66; m <= 122; m += 2) {
+            eval_q6_vec(_mm512_mul_ps(vbp_inv, _mm512_set1_ps(100.0f / (float)m)));
+        }
+        _mm512_store_ps(scales_f, _mm512_maskz_mov_ps(nz, vbest_step));
+        max_abs_sc = _mm512_reduce_max_ps(_mm512_abs_ps(_mm512_maskz_mov_ps(nz, vbest_step)));
+#else
+        for (int ib = 0; ib < 16; ++ib) {
+            const float* ws = w256 + ib * 16;
+            float max_v = 0.0f;
+            float amax  = 0.0f;
+            for (int j = 0; j < 16; ++j) {
+                float a = std::fabs(ws[j]);
+                if (a > amax) { amax = a; max_v = ws[j]; }
+            }
+            if (!(amax > 0.0f)) {
+                scales_f[ib] = 0.0f;
+                continue;
+            }
+            float best_step = -max_v * (1.0f / 32.0f);
+            double best_score = -1.0;
+            float bp = -max_v * (1.0f / 32.0f);
+            for (int m = 66; m <= 122; m += 2) {
+                float inv_step = 1.0f / (bp * ((float)m * 0.01f));
+                double sxq = 0.0, sqq = 0.0;
+                for (int j = 0; j < 16; ++j) {
+                    int q = (int)std::lrintf(ws[j] * inv_step);
+                    if (q < -32) q = -32;
+                    if (q >  31) q =  31;
+                    double qd = (double)q;
+                    sxq += (double)ws[j] * qd;
+                    sqq += qd * qd;
+                }
+                if (sqq > 0.0) {
+                    double score = (sxq * sxq) / sqq;
+                    if (score > best_score) {
+                        best_score = score;
+                        best_step  = (float)(sxq / sqq);
+                    }
+                }
+            }
+            scales_f[ib] = best_step;
+            float asc = std::fabs(best_step);
+            if (asc > max_abs_sc) max_abs_sc = asc;
+        }
+#endif
+
+        if (!(max_abs_sc > 0.0f)) {
+            std::memset(&out[b], 0, sizeof(BlockQ6_K));
+            continue;
+        }
+
+        uint16_t hd = fp32_to_fp16(max_abs_sc * (1.0f / 127.0f));
+        float d = fp16_to_fp32(hd);
+        if (!(d > 0.0f)) {
+            std::memset(&out[b], 0, sizeof(BlockQ6_K));
+            continue;
+        }
+        float inv_d = 1.0f / d;
+
+        alignas(64) uint8_t L[256];
+        for (int ib = 0; ib < 16; ++ib) {
+            const float* ws = w256 + ib * 16;
+            if (scales_f[ib] == 0.0f) {
+                out[b].scales[ib] = 0;
+                std::memset(L + ib * 16, 32, 16);
+                continue;
+            }
+            int sc0 = std::clamp((int)std::lrintf(scales_f[ib] * inv_d), -127, 127);
+            int sc_lo = std::max(-127, sc0 - 3);
+            int sc_hi = std::min( 127, sc0 + 3);
+            int best_sc = sc0;
+            float best_sse = 1e38f;
+#if defined(__AVX512F__) && !defined(__CUDA_ARCH__)
+            const __m512 vw = _mm512_loadu_ps(ws);
+            __m512 best_vq = vzero;
+            for (int sc = sc_lo; sc <= sc_hi; ++sc) {
+                float sse;
+                __m512 vq;
+                if (sc == 0) {
+                    vq  = vzero;
+                    sse = _mm512_reduce_add_ps(_mm512_mul_ps(vw, vw));
+                } else {
+                    float step = d * (float)sc;
+                    vq = _mm512_roundscale_ps(_mm512_mul_ps(vw, _mm512_set1_ps(1.0f / step)), RND);
+                    vq = _mm512_min_ps(_mm512_max_ps(vq, vm32), vp31);
+                    __m512 verr = _mm512_fnmadd_ps(vq, _mm512_set1_ps(step), vw);
+                    sse = _mm512_reduce_add_ps(_mm512_mul_ps(verr, verr));
+                }
+                if (sse < best_sse) {
+                    best_sse = sse;
+                    best_sc  = sc;
+                    best_vq  = vq;
+                }
+            }
+            out[b].scales[ib] = (int8_t)best_sc;
+            __m512i vqi = _mm512_cvtps_epi32(_mm512_add_ps(best_vq, vp32));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(L + ib * 16), _mm512_cvtepi32_epi8(vqi));
+#else
+            for (int sc = sc_lo; sc <= sc_hi; ++sc) {
+                float sse = 0.0f;
+                if (sc == 0) {
+                    for (int j = 0; j < 16; ++j) sse += ws[j] * ws[j];
+                } else {
+                    float step = d * (float)sc;
+                    float inv_step = 1.0f / step;
+                    for (int j = 0; j < 16; ++j) {
+                        int q = (int)std::lrintf(ws[j] * inv_step);
+                        if (q < -32) q = -32;
+                        if (q >  31) q =  31;
+                        float err = ws[j] - (float)q * step;
+                        sse += err * err;
+                    }
+                }
+                if (sse < best_sse) {
+                    best_sse = sse;
+                    best_sc  = sc;
+                }
+            }
+            out[b].scales[ib] = (int8_t)best_sc;
+            if (best_sc == 0) {
+                std::memset(L + ib * 16, 32, 16);
+            } else {
+                float inv_step = 1.0f / (d * (float)best_sc);
+                for (int j = 0; j < 16; ++j) {
+                    int q = (int)std::lrintf(ws[j] * inv_step);
+                    if (q < -32) q = -32;
+                    if (q >  31) q =  31;
+                    L[ib * 16 + j] = (uint8_t)(q + 32);
+                }
+            }
+#endif
+        }
+
+        out[b].d = hd;
+        for (int h = 0; h < 2; ++h) {
+            const uint8_t* Lh = L + h * 128;
+            uint8_t* ql = out[b].ql + h * 64;
+            uint8_t* qh = out[b].qh + h * 32;
+            for (int l = 0; l < 32; ++l) {
+                uint8_t q1 = Lh[l +  0];
+                uint8_t q2 = Lh[l + 32];
+                uint8_t q3 = Lh[l + 64];
+                uint8_t q4 = Lh[l + 96];
+                ql[l +  0] = (uint8_t)((q1 & 0x0Fu) | ((q3 & 0x0Fu) << 4));
+                ql[l + 32] = (uint8_t)((q2 & 0x0Fu) | ((q4 & 0x0Fu) << 4));
+                qh[l]      = (uint8_t)(((q1 >> 4) & 3u)
+                                     | (((q2 >> 4) & 3u) << 2)
+                                     | (((q3 >> 4) & 3u) << 4)
+                                     | (((q4 >> 4) & 3u) << 6));
+            }
+        }
+    }
+    return (size_t)nb * sizeof(BlockQ6_K);
 }
 
 // Blackwell sm_120a Native NVFP4 256-weight superblock (16 sub-blocks x 16 weights = 148 B = 4.625 bpw, 4-byte aligned!)
@@ -740,121 +1207,241 @@ inline void dequant_row_soa(DType dt, const uint8_t* qs_src, const uint8_t* meta
     }
 }
 
-// P1 Pre-Unpacked Planar Q3_K SOA Quantizer: FULL int8 scale dynamic range [-127 .. +127]!
-// Note: MetaQ3_K stores full int8_t scales[16] (not GGML's 6-bit [-32..+31]), AND leverages
-// negative scale (-sc) to flip the asymmetric 3-bit grid {q - 4} in [-4..+3] into {-3..+4}
-// whenever a 16-elem subblock's dominant outlier is positive! Cuts RelRMSE from 18.3% -> ~13.9%!
+// P1 Pre-Unpacked Planar Q3_K SOA Quantizer: FULL int8 scale dynamic range [-127 .. +127]
+// with wide outlier-clipping MSE search (0.44x..1.01x minimax across both signs + exact least-squares
+// step projection + vertical 16x16 AVX-512F/BW fast path)! Keeps exact MetaQ3_K + 96B planar layout!
 inline void quantize_row_q3_k_planar_soa(const float* src, uint8_t* qs_dst, MetaQ3_K* meta_dst, int64_t k) {
-    static constexpr float D_MULTS[3] = {0.92f, 0.97f, 1.02f};
+    static constexpr float INV_ALPHAS[8] = {
+        1.0f / 0.44f, 1.0f / 0.51f, 1.0f / 0.58f, 1.0f / 0.66f,
+        1.0f / 0.74f, 1.0f / 0.83f, 1.0f / 0.92f, 1.0f / 1.01f
+    };
     const int64_t nb = k / 256;
+
+#if defined(__AVX512F__) && !defined(__CUDA_ARCH__)
+    const __m512 vzero = _mm512_setzero_ps();
+    const __m512 vone  = _mm512_set1_ps( 1.0f);
+    const __m512 vmone = _mm512_set1_ps(-1.0f);
+    const __m512 vqtr  = _mm512_set1_ps( 0.25f);
+    const __m512 vthd  = _mm512_set1_ps( 1.0f / 3.0f);
+    const __m512 vm4   = _mm512_set1_ps(-4.0f);
+    const __m512 vp3   = _mm512_set1_ps( 3.0f);
+    const __m512 vp4   = _mm512_set1_ps( 4.0f);
+    const __m512 vm127 = _mm512_set1_ps(-127.0f);
+    const __m512 vp127 = _mm512_set1_ps( 127.0f);
+    constexpr int RND  = _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC;
+#endif
+
     for (int64_t b = 0; b < nb; ++b) {
         const float* w = src + b * 256;
-        float req_step_max = 0.0f;
-        float sub_min[16], sub_max_v[16], sub_abs[16];
-        for (int s = 0; s < 16; ++s) {
-            float mn = 0.0f, mx = 0.0f;
-            const float* ws = w + s * 16;
-            for (int j = 0; j < 16; ++j) {
-                float v = ws[j];
-                if (v < mn) mn = v;
-                if (v > mx) mx = v;
-            }
-            sub_min[s]   = mn;
-            sub_max_v[s] = mx;
-            float sa = std::max(-mn, mx);
-            sub_abs[s]   = sa;
-            // With sign-flipping scale in [-127..+127], the larger side always maps to magnitude 4!
-            float req_step = std::max(sa * 0.25f, std::min(-mn, mx) * (1.0f / 3.0f));
-            if (req_step > req_step_max) req_step_max = req_step;
+        alignas(64) uint8_t q_sym[256];
+
+#if defined(__AVX512F__) && !defined(__CUDA_ARCH__)
+        __m512 col[16];
+        detail::transpose_16x16_ps(w, col);
+
+        __m512 vmn = col[0], vmx = col[0];
+        for (int j = 1; j < 16; ++j) {
+            vmn = _mm512_min_ps(vmn, col[j]);
+            vmx = _mm512_max_ps(vmx, col[j]);
         }
-        if (!(req_step_max > 0.0f)) {
+        __m512 vneg_mn = _mm512_sub_ps(vzero, vmn);
+        __m512 vreq_p  = _mm512_max_ps(_mm512_mul_ps(vneg_mn, vqtr), _mm512_mul_ps(vmx, vthd));
+        __m512 vreq_n  = _mm512_max_ps(_mm512_mul_ps(vmx, vqtr),     _mm512_mul_ps(vneg_mn, vthd));
+        __mmask16 nz_p = _mm512_cmp_ps_mask(vreq_p, vzero, _CMP_GT_OQ);
+        __mmask16 nz_n = _mm512_cmp_ps_mask(vreq_n, vzero, _CMP_GT_OQ);
+        if ((nz_p | nz_n) == 0) {
             meta_dst[b].d = 0.0f;
             std::memset(meta_dst[b].scales, 0, 16);
             std::memset(qs_dst + b * 96, 0, 96);
             continue;
         }
+        __m512 vinv_rp = _mm512_maskz_div_ps(nz_p, vone,  vreq_p);
+        __m512 vinv_rn = _mm512_maskz_div_ps(nz_n, vmone, vreq_n);
 
-        const float base_d = req_step_max / 127.0f;
-        float  best_d = base_d;
-        float  best_blk_sse = 1e38f;
-        int8_t best_scales[16]{};
+        __m512 vbest_score = _mm512_set1_ps(-1.0f);
+        __m512 vbest_step  = vzero;
 
-        for (int mi = 0; mi < 3; ++mi) {
-            const float d = base_d * D_MULTS[mi];
-            const float inv_d = 1.0f / d;
-            float blk_sse = 0.0f;
-            int8_t cand_scales[16];
-
-            for (int s = 0; s < 16; ++s) {
-                if (!(sub_abs[s] > 0.0f)) {
-                    cand_scales[s] = 0;
-                    continue;
-                }
-                const float* ws = w + s * 16;
-                int best_sc = 1;
-                float best_sse = 1e38f;
-
-                // Evaluate BOTH signs: +sc covers [-4*step .. +3*step], -sc covers [-3*step .. +4*step]!
-                for (int sgn = -1; sgn <= 1; sgn += 2) {
-                    float req = (sgn > 0)
-                        ? std::max(-sub_min[s] * 0.25f, sub_max_v[s] * (1.0f / 3.0f))
-                        : std::max(sub_max_v[s] * 0.25f, -sub_min[s] * (1.0f / 3.0f));
-                    int sc0 = std::clamp((int)std::lrintf(req * inv_d), 1, 127);
-                    int sc_lo = std::max(1,   sc0 - 6);
-                    int sc_hi = std::min(127, sc0 + 4);
-                    for (int mag = sc_lo; mag <= sc_hi; ++mag) {
-                        int sc = sgn * mag;
-                        float step = d * (float)sc;
-                        float inv_step = 1.0f / step;
-                        float sse = 0.0f;
-                        for (int j = 0; j < 16; ++j) {
-                            int q = (int)std::lrintf(ws[j] * inv_step) + 4;
-                            if (q < 0) q = 0;
-                            if (q > 7) q = 7;
-                            float err = ws[j] - (float)(q - 4) * step;
-                            sse += err * err;
-                        }
-                        if (sse < best_sse) {
-                            best_sse = sse;
-                            best_sc  = sc;
-                        }
-                    }
-                }
-                cand_scales[s] = (int8_t)best_sc;
-                blk_sse += best_sse;
+        // Evaluate BOTH signs simultaneously per alpha (halves L1 loads of col[0..15]!)
+        for (int a = 0; a < 8; ++a) {
+            __m512 via   = _mm512_set1_ps(INV_ALPHAS[a]);
+            __m512 vinv0 = _mm512_mul_ps(vinv_rp, via);
+            __m512 vinv1 = _mm512_mul_ps(vinv_rn, via);
+            __m512 vsxq0 = vzero, vsqq0 = vzero;
+            __m512 vsxq1 = vzero, vsqq1 = vzero;
+            for (int j = 0; j < 16; ++j) {
+                __m512 cj  = col[j];
+                __m512 vq0 = _mm512_roundscale_ps(_mm512_mul_ps(cj, vinv0), RND);
+                __m512 vq1 = _mm512_roundscale_ps(_mm512_mul_ps(cj, vinv1), RND);
+                vq0 = _mm512_min_ps(_mm512_max_ps(vq0, vm4), vp3);
+                vq1 = _mm512_min_ps(_mm512_max_ps(vq1, vm4), vp3);
+                vsxq0 = _mm512_fmadd_ps(cj,  vq0, vsxq0);
+                vsqq0 = _mm512_fmadd_ps(vq0, vq0, vsqq0);
+                vsxq1 = _mm512_fmadd_ps(cj,  vq1, vsxq1);
+                vsqq1 = _mm512_fmadd_ps(vq1, vq1, vsqq1);
             }
-            if (blk_sse < best_blk_sse) {
-                best_blk_sse = blk_sse;
-                best_d = d;
-                std::memcpy(best_scales, cand_scales, 16);
+            __mmask16 ok0 = _mm512_cmp_ps_mask(vsqq0, vzero, _CMP_GT_OQ);
+            __m512 vst0   = _mm512_maskz_div_ps(ok0, vsxq0, vsqq0);
+            __m512 vsc0   = _mm512_maskz_mul_ps(ok0, vsxq0, vst0);
+            __mmask16 bt0 = _mm512_mask_cmp_ps_mask(ok0, vsc0, vbest_score, _CMP_GT_OQ);
+            vbest_score   = _mm512_mask_mov_ps(vbest_score, bt0, vsc0);
+            vbest_step    = _mm512_mask_mov_ps(vbest_step,  bt0, vst0);
+
+            __mmask16 ok1 = _mm512_cmp_ps_mask(vsqq1, vzero, _CMP_GT_OQ);
+            __m512 vst1   = _mm512_maskz_div_ps(ok1, vsxq1, vsqq1);
+            __m512 vsc1   = _mm512_maskz_mul_ps(ok1, vsxq1, vst1);
+            __mmask16 bt1 = _mm512_mask_cmp_ps_mask(ok1, vsc1, vbest_score, _CMP_GT_OQ);
+            vbest_score   = _mm512_mask_mov_ps(vbest_score, bt1, vsc1);
+            vbest_step    = _mm512_mask_mov_ps(vbest_step,  bt1, vst1);
+        }
+        // One coordinate-descent refinement pass
+        {
+            __mmask16 ok_r = _mm512_cmp_ps_mask(vbest_step, vzero, _CMP_NEQ_OQ);
+            __m512 vinv_r  = _mm512_maskz_div_ps(ok_r, vone, vbest_step);
+            __m512 vsxq = vzero, vsqq = vzero;
+            for (int j = 0; j < 16; ++j) {
+                __m512 cj = col[j];
+                __m512 vq = _mm512_roundscale_ps(_mm512_mul_ps(cj, vinv_r), RND);
+                vq = _mm512_min_ps(_mm512_max_ps(vq, vm4), vp3);
+                vsxq = _mm512_fmadd_ps(cj, vq, vsxq);
+                vsqq = _mm512_fmadd_ps(vq, vq, vsqq);
             }
+            __mmask16 ok = _mm512_cmp_ps_mask(vsqq, vzero, _CMP_GT_OQ);
+            __m512 vst   = _mm512_maskz_div_ps(ok, vsxq, vsqq);
+            __m512 vsc   = _mm512_maskz_mul_ps(ok, vsxq, vst);
+            __mmask16 bt = _mm512_mask_cmp_ps_mask(ok, vsc, vbest_score, _CMP_GT_OQ);
+            vbest_step   = _mm512_mask_mov_ps(vbest_step, bt, vst);
         }
 
-        meta_dst[b].d = best_d;
-        std::memcpy(meta_dst[b].scales, best_scales, 16);
+        float max_opt = _mm512_reduce_max_ps(_mm512_abs_ps(vbest_step));
+        if (!(max_opt > 0.0f)) {
+            meta_dst[b].d = 0.0f;
+            std::memset(meta_dst[b].scales, 0, 16);
+            std::memset(qs_dst + b * 96, 0, 96);
+            continue;
+        }
+        const float d = max_opt * (1.0f / 127.0f);
+        const float inv_d = 1.0f / d;
+        meta_dst[b].d = d;
+
+        __m512 vsc_f = _mm512_roundscale_ps(_mm512_mul_ps(vbest_step, _mm512_set1_ps(inv_d)), RND);
+        vsc_f = _mm512_min_ps(_mm512_max_ps(vsc_f, vm127), vp127);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(meta_dst[b].scales),
+                         _mm512_cvtepi32_epi8(_mm512_cvtps_epi32(vsc_f)));
+
+        alignas(64) float inv_steps[16];
+        __mmask16 sc_nz = _mm512_cmp_ps_mask(vsc_f, vzero, _CMP_NEQ_OQ);
+        __m512 vinv_f = _mm512_maskz_div_ps(sc_nz, vone, _mm512_mul_ps(vsc_f, _mm512_set1_ps(d)));
+        _mm512_store_ps(inv_steps, vinv_f);
+
+        for (int s = 0; s < 16; ++s) {
+            __m512 vw = _mm512_loadu_ps(w + s * 16);
+            __m512 vq = _mm512_roundscale_ps(_mm512_mul_ps(vw, _mm512_set1_ps(inv_steps[s])), RND);
+            vq = _mm512_add_ps(_mm512_min_ps(_mm512_max_ps(vq, vm4), vp3), vp4);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(q_sym + s * 16),
+                             _mm512_cvtepi32_epi8(_mm512_cvtps_epi32(vq)));
+        }
+#else
+        float opt_step[16];
+        float max_opt = 0.0f;
+        for (int s = 0; s < 16; ++s) {
+            const float* ws = w + s * 16;
+            float mn = ws[0], mx = ws[0];
+            for (int j = 1; j < 16; ++j) {
+                float v = ws[j];
+                if (v < mn) mn = v;
+                if (v > mx) mx = v;
+            }
+            if (mn == 0.0f && mx == 0.0f) {
+                opt_step[s] = 0.0f;
+                continue;
+            }
+            float req_pos = std::max(-mn * 0.25f,  mx * (1.0f / 3.0f));
+            float req_neg = std::max( mx * 0.25f, -mn * (1.0f / 3.0f));
+            float best_score = -1.0f;
+            float best_step  = (req_pos > 0.0f) ? req_pos : -req_neg;
+
+            auto eval_step = [&](float inv_step) {
+                float sxq = 0.0f, sqq = 0.0f;
+                for (int j = 0; j < 16; ++j) {
+                    int q = (int)std::lrintf(ws[j] * inv_step);
+                    if (q < -4) q = -4;
+                    if (q >  3) q =  3;
+                    float qf = (float)q;
+                    sxq += ws[j] * qf;
+                    sqq += qf * qf;
+                }
+                if (sqq > 0.0f) {
+                    float score = (sxq * sxq) / sqq;
+                    if (score > best_score) {
+                        best_score = score;
+                        best_step  = sxq / sqq;
+                    }
+                }
+            };
+            if (req_pos > 0.0f) {
+                float inv_rp = 1.0f / req_pos;
+                for (float ia : INV_ALPHAS) eval_step(inv_rp * ia);
+            }
+            if (req_neg > 0.0f) {
+                float inv_rn = -1.0f / req_neg;
+                for (float ia : INV_ALPHAS) eval_step(inv_rn * ia);
+            }
+            if (best_step != 0.0f) eval_step(1.0f / best_step);
+            opt_step[s] = best_step;
+            float aopt = std::fabs(best_step);
+            if (aopt > max_opt) max_opt = aopt;
+        }
+        if (!(max_opt > 0.0f)) {
+            meta_dst[b].d = 0.0f;
+            std::memset(meta_dst[b].scales, 0, 16);
+            std::memset(qs_dst + b * 96, 0, 96);
+            continue;
+        }
+        const float d = max_opt * (1.0f / 127.0f);
+        const float inv_d = 1.0f / d;
+        meta_dst[b].d = d;
+        for (int s = 0; s < 16; ++s) {
+            int sc = std::clamp((int)std::lrintf(opt_step[s] * inv_d), -127, 127);
+            meta_dst[b].scales[s] = (int8_t)sc;
+            if (sc == 0) {
+                std::memset(q_sym + s * 16, 4, 16);
+            } else {
+                const float* ws = w + s * 16;
+                float inv_step = 1.0f / (d * (float)sc);
+                for (int j = 0; j < 16; ++j) {
+                    int q = (int)std::lrintf(ws[j] * inv_step) + 4;
+                    if (q < 0) q = 0;
+                    if (q > 7) q = 7;
+                    q_sym[s * 16 + j] = (uint8_t)q;
+                }
+            }
+        }
+#endif
 
         uint8_t* q_out = qs_dst + b * 96;
         uint8_t* qs_lo = q_out;
-        uint64_t* km   = reinterpret_cast<uint64_t*>(q_out + 64);
-        std::memset(q_out, 0, 96);
-
-        uint8_t q_sym[256];
-        for (int s = 0; s < 16; ++s) {
-            int sc = (int)best_scales[s];
-            if (sc == 0) {
-                std::memset(q_sym + s * 16, 4, 16);
-                continue;
-            }
-            float inv_step = 1.0f / (best_d * (float)sc);
-            const float* ws = w + s * 16;
-            for (int j = 0; j < 16; ++j) {
-                int q = (int)std::lrintf(ws[j] * inv_step) + 4;
-                if (q < 0) q = 0;
-                if (q > 7) q = 7;
-                q_sym[s * 16 + j] = (uint8_t)q;
-            }
-        }
-
+#if defined(__AVX512BW__) && !defined(__CUDA_ARCH__)
+        const __m512i m3 = _mm512_set1_epi8(0x03);
+        const __m512i m4 = _mm512_set1_epi8(0x04);
+        uint64_t km[4];
+        __m512i q0 = _mm512_load_si512(reinterpret_cast<const __m512i*>(q_sym +   0));
+        __m512i q1 = _mm512_load_si512(reinterpret_cast<const __m512i*>(q_sym +  64));
+        __m512i q2 = _mm512_load_si512(reinterpret_cast<const __m512i*>(q_sym + 128));
+        __m512i q3 = _mm512_load_si512(reinterpret_cast<const __m512i*>(q_sym + 192));
+        km[0] = (uint64_t)_mm512_test_epi8_mask(q0, m4);
+        km[1] = (uint64_t)_mm512_test_epi8_mask(q1, m4);
+        km[2] = (uint64_t)_mm512_test_epi8_mask(q2, m4);
+        km[3] = (uint64_t)_mm512_test_epi8_mask(q3, m4);
+        std::memcpy(q_out + 64, km, 32);
+        __m512i l0 = _mm512_and_si512(q0, m3);
+        __m512i l1 = _mm512_slli_epi16(_mm512_and_si512(q1, m3), 2);
+        __m512i l2 = _mm512_slli_epi16(_mm512_and_si512(q2, m3), 4);
+        __m512i l3 = _mm512_slli_epi16(_mm512_and_si512(q3, m3), 6);
+        __m512i packed = _mm512_or_si512(_mm512_or_si512(l0, l1), _mm512_or_si512(l2, l3));
+        _mm512_storeu_si512(reinterpret_cast<__m512i*>(qs_lo), packed);
+#else
+        uint64_t km[4] = {0, 0, 0, 0};
+        std::memset(qs_lo, 0, 64);
         for (int quad = 0; quad < 4; ++quad) {
             uint64_t mask64 = 0;
             const int shift = quad * 2;
@@ -867,11 +1454,48 @@ inline void quantize_row_q3_k_planar_soa(const float* src, uint8_t* qs_dst, Meta
             }
             km[quad] = mask64;
         }
+        std::memcpy(q_out + 64, km, 32);
+#endif
     }
 }
 
 inline void dequant_row_q3_k_soa(const uint8_t* qs_src, const MetaQ3_K* meta_src, float* dst, size_t k) {
     size_t nb = k / 256;
+#if defined(__AVX512BW__) && !defined(__CUDA_ARCH__)
+    const __m512i m3 = _mm512_set1_epi8(0x03);
+    const __m512i v4 = _mm512_set1_epi8(0x04);
+    for (size_t b = 0; b < nb; ++b) {
+        float d = meta_src[b].d;
+        const uint8_t* qs_lo = qs_src + b * 96;
+        uint64_t km[4];
+        std::memcpy(km, qs_lo + 64, 32);
+        __m512i raw64 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(qs_lo));
+
+        __m512i q[4];
+        q[0] = _mm512_and_si512(raw64, m3);
+        q[1] = _mm512_and_si512(_mm512_srli_epi16(raw64, 2), m3);
+        q[2] = _mm512_and_si512(_mm512_srli_epi16(raw64, 4), m3);
+        q[3] = _mm512_and_si512(_mm512_srli_epi16(raw64, 6), m3);
+
+        float* out = dst + b * 256;
+        for (int quad = 0; quad < 4; ++quad) {
+            __m512i qs = _mm512_mask_sub_epi8(q[quad], (__mmask64)(~km[quad]), q[quad], v4);
+            const int s0 = quad * 4;
+            _mm512_storeu_ps(out + (s0 + 0) * 16,
+                _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(qs, 0))),
+                              _mm512_set1_ps(d * (float)meta_src[b].scales[s0 + 0])));
+            _mm512_storeu_ps(out + (s0 + 1) * 16,
+                _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(qs, 1))),
+                              _mm512_set1_ps(d * (float)meta_src[b].scales[s0 + 1])));
+            _mm512_storeu_ps(out + (s0 + 2) * 16,
+                _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(qs, 2))),
+                              _mm512_set1_ps(d * (float)meta_src[b].scales[s0 + 2])));
+            _mm512_storeu_ps(out + (s0 + 3) * 16,
+                _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(qs, 3))),
+                              _mm512_set1_ps(d * (float)meta_src[b].scales[s0 + 3])));
+        }
+    }
+#else
     for (size_t b = 0; b < nb; ++b) {
         float d = meta_src[b].d;
         const uint8_t* qs_lo = qs_src + b * 96;
@@ -891,6 +1515,7 @@ inline void dequant_row_q3_k_soa(const uint8_t* qs_src, const MetaQ3_K* meta_src
             }
         }
     }
+#endif
 }
 
 } // namespace q4e
