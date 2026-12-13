@@ -155,6 +155,7 @@ public:
     size_t vram_bytes() const { return total_vram_bytes_; }
     size_t ram_bytes() const { return total_ram_bytes_; }
     int    shortlist_size() const { return shortlist_k_; }
+    DType  weight_dtype() const { return linear_dtype_; }
 
     void destroy_graphs();
 
@@ -210,17 +211,17 @@ private:
         const float* attn_conv_base0 = nullptr; // [2, 2048]   FP32
         const float* attn_conv_base1 = nullptr; // [2, 2048]   FP32
 
-        const void*  qkv_proj = nullptr; // [2560, 2048] Q8_0 (Q[2048] | K[256] | V[256])
-        const void*  kv_proj  = nullptr; // [512, 2048]  Q8_0 pointer into qkv_proj + 2048 rows!
-        const void*  o_proj   = nullptr; // [2048, 2048] Q8_0
+        const void*  qkv_proj = nullptr; // [2560, 2048] NVFP4 or Q8_0 (Q[2048] | K[256] | V[256])
+        const void*  kv_proj  = nullptr; // [512, 2048]  NVFP4 or Q8_0 pointer into qkv_proj + 2048 rows!
+        const void*  o_proj   = nullptr; // [2048, 2048] NVFP4 or Q8_0
 
         const void*  mlp_conv_proj  = nullptr; // [512, 2048] Q8_0
         const float* mlp_conv_base0 = nullptr; // [2, 2048]   FP32
         const float* mlp_conv_base1 = nullptr; // [2, 2048]   FP32
 
-        const void*  gate_proj = nullptr; // [6144, 2048] Q8_0
-        const void*  up_proj   = nullptr; // [6144, 2048] Q8_0
-        const void*  down_proj = nullptr; // [2048, 6144] Q8_0
+        const void*  gate_proj = nullptr; // [6144, 2048] NVFP4 or Q8_0
+        const void*  up_proj   = nullptr; // [6144, 2048] NVFP4 or Q8_0
+        const void*  down_proj = nullptr; // [2048, 6144] NVFP4 or Q8_0
 
         uint16_t* kv_k_ring = nullptr; // [DFLASH_KV_RING, 2, 128] BF16
         uint16_t* kv_v_ring = nullptr; // [DFLASH_KV_RING, 2, 128] BF16
@@ -228,6 +229,7 @@ private:
 
     bool          loaded_           = false;
     DFlash2Config cfg_{};
+    DType         linear_dtype_     = DType::NVFP4;
     size_t        total_vram_bytes_ = 0;
     size_t        total_ram_bytes_  = 0;
 
@@ -236,7 +238,7 @@ private:
     uint16_t* kv_pool_vram_ = nullptr;
     float*    d_inv_freq_   = nullptr; // [64] FP32
 
-    const void*  fc_q8_               = nullptr; // [2048, 10240] Q8_0
+    const void*  fc_w_                = nullptr; // [2048, 10240] NVFP4 or Q8_0
     const float* hidden_norm_f32_     = nullptr; // [2048] FP32
     const float* final_norm_f32_      = nullptr; // [2048] FP32
     const void*  sel_hidden_proj_q8_  = nullptr; // [256, 2048] Q8_0
