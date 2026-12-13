@@ -16,6 +16,12 @@ source "${ENGINE_DIR}/scripts/env.sh"
 #   - packs/qwen4-35b-a3b-nvfp4-dense  (opt-in: NVFP4 40-layer dense, +322 hot experts)
 # Runtime env overrides:
 #   - Q4E_VRAM_KV=65536 (DEFAULT: zero PCIe KV spill up to 64K + FP16 prefill borrow; override e.g. 32768 or 98304)
+#   - Q4E_VRAM_RESERVE_MB=240 (DEFAULT: 240 MiB safety reserve -> reclaims ~200 MiB = +126 hot slots vs legacy 440 MiB; keeps >=220 MiB floor)
+#   - Q4E_CKPT_SLOTS=3 (DEFAULT when B_init<=4 & max_b<=5: instant rollback for acc=0..2, saves 34.7 MB = +21 hot slots; override 4 for legacy)
+#   - Q4E_DFLASH_COST_SCHED=1 (DEFAULT: throughput-driven adaptive B=2..5 + M=1 AR fallback on acc<0.30; 0 = legacy acceptance-only B=3..4)
+#   - Q4E_DFLASH_MAX_B=5 (DEFAULT when cost sched on: unlocks B=5 probing with cold-cliff hysteresis)
+#   - Q4E_CRIT_HOT=1 (DEFAULT: HybriMoE per-layer CPU critical-path-aware hot cache promotion/rebalance; 0 = legacy uniform)
+#   - Q4E_PCIE_MIN_M=7 (DEFAULT: PCIe-share cold peeling min batch M; override 3 or 4 for A/B)
 #   - Q4E_XLAYER_PF=1 (opt-in low-power DFlash-only scalar L3 cold-expert prefetch; default off)
 #   - Q4E_TIER_A_DEDUP=1 (opt-in for low-RAM hosts: freeze Tier-A in VRAM to save ~3.6-3.9 GiB DDR5; default full 16.25 GiB pinned RAM mirror for max dynamic-hot hit rate)
 PACK_DIR="${Q4E_PACK:-${ENGINE_DIR}/packs/qwen4-35b-a3b-mixed-q6}"
@@ -24,7 +30,7 @@ PORT="${Q4E_PORT:-8080}"
 CTX="${Q4E_CTX:-262144}"
 VRAM_KV="${Q4E_VRAM_KV:-65536}"
 KV_FLAG="${Q4E_KV_FLAG:---kv-q4}"
-HOT_MB="${Q4E_HOT_MB:-5200}"
+HOT_MB="${Q4E_HOT_MB:-5600}"
 THREADS="${Q4E_THREADS:-8}"
 MTP_K="${Q4E_MTP_K:-2}"
 MTP_MIN_P="${Q4E_MTP_MIN_P:-0.55}"

@@ -31,7 +31,7 @@ struct EngineOptions {
     int    max_ctx         = 32768; // total max context (up to 262144 with RAM KV spill!)
     int    vram_kv_cap     = 32768; // tokens kept in VRAM KV before spilling to pinned RAM
     int    kv_quant        = 1;     // KV cache format: 0=FP16, 1=Q8_0 (53% VRAM), 2=Q4_0 (28% VRAM!)
-    int    hot_vram_mb     = 5200;  // target VRAM budget reserved for Exclusive Hot Experts (auto-clamped to safe VRAM floor)
+    int    hot_vram_mb     = 5600;  // target VRAM budget reserved for Exclusive Hot Experts (auto-clamped to safe VRAM floor)
     int    ple_cache_mb    = 256;   // RAM LRU cache for PLE rows
     int    cpu_threads     = 8;     // ALL 8 physical Zen 4 cores (caller on core 0 + 7 pinned workers on cores 1..7)
     bool   enable_mtp      = true;  // load blk.40 MTP speculative layer if present (100% VRAM!)
@@ -344,6 +344,13 @@ private:
     std::vector<float>      expert_prior_;
     std::vector<float>      expert_score_;
     std::vector<uint64_t>   expert_last_step_;
+    std::vector<float>      layer_crit_us_;      // HybriMoE per-layer EMA (us) of CPU cold-expert exposure (n_cold_jobs >= 2)
+    float                   crit_ref_us_      = 0.0f;
+    bool                    crit_active_      = false;
+    bool                    crit_hot_enabled_ = true; // Q4E_CRIT_HOT (default 1)
+    int                     pcie_min_m_       = 7;    // Q4E_PCIE_MIN_M (default 7)
+    int                     pcie_min_cold_    = 6;    // Q4E_PCIE_MIN_COLD (default 6 when pcie_min_m_>=7, 5 otherwise)
+    uint32_t                dflash_b_warmed_mask_ = 0; // tracks B widths with captured graphs to avoid capture-spike EMA bias
     float                   decay_lut_[128]{};
     const int32_t*          next_ple_tokens_ = nullptr;
     int                     next_ple_count_  = 0;
@@ -563,6 +570,9 @@ private:
     void sync_hot_ptrs_to_gpu();
     void wait_adapt_copies();
     float live_expert_score(size_t gid, uint64_t now) const;
+    void  update_crit_ref();
+    float layer_crit_ratio(int l) const;
+    void  layer_promo_thresholds(int l, float& min_cold_score, float& active_margin) const;
     void maybe_promote_cold_expert(int l, int best_cold_e, float best_cold_score, const uint64_t active_mask[4]);
     void refill_empty_cache_slots();
     size_t compute_prefill_arena_bytes(int M, int kv_fp16_cap = 0) const;

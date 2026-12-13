@@ -174,6 +174,10 @@ void Qwen4Engine::unload() {
     hfree(h_mtp_params_);    cfree(d_mtp_params_);
     destroy_decode_graphs();
     mailbox_seq_ = 0;
+    dflash_b_warmed_mask_ = 0;
+    layer_crit_us_.clear();
+    crit_ref_us_ = 0.0f;
+    crit_active_ = false;
     adapt_pending_ = false;
     adapt_last_ev_ = nullptr;
     adapt_slot_ = 0;
@@ -249,6 +253,15 @@ void Qwen4Engine::load(const EngineOptions& opts) {
     opts_ = opts;
     std::fill_n(dflash_tap_slot_, 64, -1);
     capture_dflash_taps_ = false;
+    {
+        const char* ch_env = std::getenv("Q4E_CRIT_HOT");
+        crit_hot_enabled_ = (!ch_env || !*ch_env) ? true : (std::atoi(ch_env) != 0);
+        const char* pm_env = std::getenv("Q4E_PCIE_MIN_M");
+        pcie_min_m_ = (pm_env && *pm_env) ? std::clamp(std::atoi(pm_env), 1, MAX_DEC_M + 1) : 7;
+        const char* pc_env = std::getenv("Q4E_PCIE_MIN_COLD");
+        pcie_min_cold_ = (pc_env && *pc_env) ? std::clamp(std::atoi(pc_env), 2, 32)
+                                             : ((pcie_min_m_ >= 7) ? 6 : 5);
+    }
     auto t0 = std::chrono::high_resolution_clock::now();
 
     idx_ = load_pack_index(opts.pack_dir);
@@ -413,15 +426,35 @@ void Qwen4Engine::load(const EngineOptions& opts) {
             int cap_l = tl[(size_t)i] + 1; // SGLang qwen4_exp captures hidden_states AFTER Pre-Attn HC Mix of layer (tid + 1)!
             if (cap_l >= 0 && cap_l < 64) dflash_tap_slot_[cap_l] = i;
         }
-        int max_b = opts_.dflash_adaptive ? std::max(opts_.dflash_block, 4) : opts_.dflash_block;
-        int want_ckpts = std::max(std::clamp(max_b - 1, 1, MAX_DFLASH_B - 1),
+        const char* cs_env = std::getenv("Q4E_DFLASH_COST_SCHED");
+        const bool use_cost_sched = (!cs_env || !*cs_env) ? true : (std::atoi(cs_env) != 0);
+        const char* mb_env = std::getenv("Q4E_DFLASH_MAX_B");
+        const int env_max_b = (mb_env && *mb_env)
+            ? std::clamp(std::atoi(mb_env), 2, MAX_DFLASH_B)
+            : (use_cost_sched ? 5 : 4);
+        const int b_init = std::clamp(opts_.dflash_block, 2, MAX_DFLASH_B);
+        const int max_b = opts_.dflash_adaptive
+            ? std::clamp(std::max(opts_.dflash_block, env_max_b), 2, MAX_DFLASH_B)
+            : b_init;
+        const char* ck_env = std::getenv("Q4E_CKPT_SLOTS");
+        int want_ckpts = 0;
+        if (ck_env && *ck_env) {
+            want_ckpts = std::clamp(std::atoi(ck_env), 1, MAX_DFLASH_B - 1);
+        } else if (b_init <= 4 && max_b <= 5) {
+            // 3 slots cover accepted=0,1,2 with instant 0.18ms rollback; only rare accepted==3&&cur_k==4 replays 1 tok (saves 34.7 MB = +21 hot slots)
+            want_ckpts = 3;
+        } else {
+            want_ckpts = std::max(std::clamp(max_b - 1, 1, MAX_DFLASH_B - 1),
                                   (opts_.lookup_max_t > 1) ? 4 : 0);
+        }
         alloc_spec_checkpoints(want_ckpts);
         has_mtp_ = false;
     } else if (opts_.enable_mtp && cfg.n_mtp_layers > 0) {
         load_mtp();
     } else if (opts_.lookup_max_t > 2) {
-        alloc_spec_checkpoints(4);
+        const char* ck_env = std::getenv("Q4E_CKPT_SLOTS");
+        int want_ckpts = (ck_env && *ck_env) ? std::clamp(std::atoi(ck_env), 1, MAX_DFLASH_B - 1) : 3;
+        alloc_spec_checkpoints(want_ckpts);
     }
 
     // 5. Exclusive Zero-Duplication Hot (VRAM) + Cold (RAM) MoE Expert Loading!
@@ -643,6 +676,7 @@ void Qwen4Engine::destroy_decode_graphs() {
     if (graph_mtp_chain_tk_) { cudaGraphExecDestroy(graph_mtp_chain_tk_); graph_mtp_chain_tk_ = nullptr; }
     if (graph_mtp_chain_l_)  { cudaGraphExecDestroy(graph_mtp_chain_l_);  graph_mtp_chain_l_  = nullptr; }
     graph_mtp_gen_ = 0;
+    dflash_b_warmed_mask_ = 0;
     dflash2_.destroy_graphs();
 }
 
@@ -656,6 +690,9 @@ void Qwen4Engine::load_experts_exclusive() {
     expert_prior_.assign(total_exps, 0.08f);
     expert_score_.assign(total_exps, 0.0f);
     expert_last_step_.assign(total_exps, 0);
+    layer_crit_us_.assign(cfg.n_layers, 0.0f);
+    crit_ref_us_ = 0.0f;
+    crit_active_ = false;
     decode_step_ = 0;
     stat_adapt_promos_ = 0;
     for (int d = 0; d < 128; ++d) decay_lut_[d] = std::pow(0.92f, (float)d);
@@ -694,8 +731,18 @@ void Qwen4Engine::load_experts_exclusive() {
     //    never even touches/faults RAM pages for permanent Tier-A VRAM experts!
     size_t vram_free = 0, vram_total = 0;
     Q4E_CUDA_CHECK(cudaMemGetInfo(&vram_free, &vram_total));
-    const size_t xpf_carve = xlayer_router_q8_vram_ ? (22ULL * 1024 * 1024) : 0ULL;
-    size_t headroom = (440ULL * 1024 * 1024) - xpf_carve;
+    // Reclaim ~200 MiB (+126 hot slots) vs legacy 440 MiB while preserving >=220 MiB free safety margin
+    // even after CUDA Graph instantiation & 64K prefill borrow (override via Q4E_VRAM_RESERVE_MB).
+    const char* res_env = std::getenv("Q4E_VRAM_RESERVE_MB");
+    const size_t base_reserve_mib = (res_env && *res_env)
+        ? (size_t)std::clamp(std::atoi(res_env), 160, 2048)
+        : 240ULL;
+    const size_t xpf_carve = xlayer_router_q8_vram_ ? (20ULL * 1024 * 1024) : 0ULL;
+    const size_t min_reserve_bytes = 220ULL * 1024 * 1024;
+    size_t headroom = base_reserve_mib * 1024ULL * 1024ULL;
+    if (xpf_carve > 0 && headroom > min_reserve_bytes) {
+        headroom = std::max(min_reserve_bytes, headroom - xpf_carve);
+    }
     size_t max_safe_vram = (vram_free > headroom) ? (vram_free - headroom) : 0;
     size_t target_vram = std::min<size_t>((size_t)opts_.hot_vram_mb * 1024ULL * 1024ULL, max_safe_vram);
 
@@ -1134,6 +1181,59 @@ float Qwen4Engine::live_expert_score(size_t gid, uint64_t now) const {
     return prior_base + expert_score_[gid] * fac;
 }
 
+void Qwen4Engine::update_crit_ref() {
+    if (!crit_hot_enabled_ || layer_crit_us_.empty()) {
+        crit_ref_us_ = 0.0f;
+        crit_active_ = false;
+        return;
+    }
+    float all_v[64];
+    float pos_v[64];
+    const int nl = std::min<int>((int)layer_crit_us_.size(), 64);
+    int n_pos = 0;
+    for (int l = 0; l < nl; ++l) {
+        float v = layer_crit_us_[l];
+        all_v[l] = v;
+        if (v >= 15.0f) pos_v[n_pos++] = v;
+    }
+    if (n_pos == 0) {
+        crit_ref_us_ = 0.0f;
+        crit_active_ = false;
+        return;
+    }
+    std::nth_element(all_v, all_v + (nl / 2), all_v + nl);
+    float med_all = all_v[nl / 2];
+    std::nth_element(pos_v, pos_v + (n_pos / 2), pos_v + n_pos);
+    float med_pos = pos_v[n_pos / 2];
+    crit_ref_us_ = (med_all >= 20.0f) ? med_all : std::max(med_pos, 50.0f);
+    crit_active_ = (crit_ref_us_ >= 20.0f);
+}
+
+float Qwen4Engine::layer_crit_ratio(int l) const {
+    if (!crit_hot_enabled_ || !crit_active_ || l < 0 || l >= (int)layer_crit_us_.size() || crit_ref_us_ <= 1e-3f) {
+        return 1.0f;
+    }
+    return layer_crit_us_[l] / crit_ref_us_;
+}
+
+void Qwen4Engine::layer_promo_thresholds(int l, float& min_cold_score, float& active_margin) const {
+    min_cold_score = 0.95f;
+    active_margin  = 0.40f;
+    if (!crit_hot_enabled_ || !crit_active_ || l < 0 || l >= (int)layer_crit_us_.size()) return;
+    const float crit_us = layer_crit_us_[l];
+    const float ratio   = layer_crit_ratio(l);
+    if (crit_us < 15.0f || ratio < 0.35f) {
+        // Zero/negligible CPU cold exposure on this layer: raise bar to avoid wasteful PCIe DMA
+        min_cold_score = 1.25f;
+        active_margin  = 0.65f;
+    } else if (ratio > 1.15f) {
+        // High-exposure bottleneck layer: promote faster with slightly lower margin
+        const float boost = std::clamp((ratio - 1.0f) * 0.25f, 0.0f, 0.30f);
+        min_cold_score = 0.95f - 0.50f * boost; // down to 0.80f
+        active_margin  = 0.40f - 0.50f * boost; // down to 0.25f
+    }
+}
+
 void Qwen4Engine::maybe_promote_cold_expert(int l, int best_cold_e, float best_cold_score,
                                             const uint64_t active_mask[4]) {
     if (!opts_.enable_dynamic_hot || best_cold_e < 0 || l < 0 || l >= (int)layer_cache_.size()) return;
@@ -1180,10 +1280,12 @@ void Qwen4Engine::maybe_promote_cold_expert(int l, int best_cold_e, float best_c
     if (v_idx < 0) return;
 
     auto& victim = lc.slots[v_idx];
-    // Additive SLRU admission: immediately replace stale/prefill-only (<0.45) slots; require +0.40 margin over active decode slots
+    // Additive SLRU admission modulated by HybriMoE per-layer CPU critical-path exposure
     if (victim.exp_id >= 0) {
-        if (best_cold_score < 0.95f) return;
-        if (min_score >= 0.45f && best_cold_score < min_score + 0.40f) return;
+        float min_cold_sc = 0.95f, act_margin = 0.40f;
+        layer_promo_thresholds(l, min_cold_sc, act_margin);
+        if (best_cold_score < min_cold_sc) return;
+        if (min_score >= 0.45f && best_cold_score < min_score + act_margin) return;
     }
 
     // 2. Non-blocking check that staging buffer is free -> ZERO stall on CPU decode critical path!
@@ -1981,7 +2083,10 @@ void Qwen4Engine::load_mtp() {
     Q4E_CUDA_CHECK(cudaMalloc(&mtp_idx_pooled_k_, max_pools * cfg.indexer_dim * sizeof(uint16_t)));
 
     // Allocate zero-recompute VRAM checkpoint pool for instant 0.18 ms DeltaNet/Conv/PLE rollback!
-    int want_slots = std::clamp(std::max(opts_.mtp_draft_k, (opts_.lookup_max_t > 1) ? 4 : 0), 0, 4);
+    const char* ck_env = std::getenv("Q4E_CKPT_SLOTS");
+    int want_slots = (ck_env && *ck_env)
+        ? std::clamp(std::atoi(ck_env), 1, MAX_DFLASH_B - 1)
+        : std::clamp(std::max(opts_.mtp_draft_k, (opts_.lookup_max_t > 1) ? 3 : 0), 0, 4);
     alloc_spec_checkpoints(want_slots);
 
     has_mtp_ = true;
@@ -2000,6 +2105,9 @@ void Qwen4Engine::reset_state() {
     stat_gpu_hits_ = 0;
     stat_cpu_hits_ = 0;
     stat_cold_skipped_ = 0;
+    std::fill(layer_crit_us_.begin(), layer_crit_us_.end(), 0.0f);
+    crit_ref_us_ = 0.0f;
+    crit_active_ = false;
 
     if (ssm_pool_) {
         Q4E_CUDA_CHECK(cudaMemsetAsync(ssm_pool_,  0, (size_t)n_recr_ * ssm_one_elems_  * sizeof(uint16_t), stream_comp_));
@@ -2024,13 +2132,26 @@ void Qwen4Engine::run_hc_mix(int M, const void* w_norm, const void* w_down_inj, 
     }
     if (inject_out != nullptr) {
         gpu_linear_q8(w_down_inj, di_dt, d_xn_, Q8_SLOT_XN, d_lo_inj_, M, hc_lr + hc, hc_dim, stream_comp_);
+#ifdef Q4E_HAS_FUSED_HC
+        gpu_hc_scale_silu_split_q8(d_lo_inj_, d_lo_silu_, Q8_SLOT_LO, inject_out, M, hc_lr, hc, stream_comp_);
+#else
         gpu_hc_scale_silu_split(d_lo_inj_, d_lo_silu_, inject_out, M, hc_lr, hc, stream_comp_);
+#endif
     } else {
         gpu_linear_q8(w_down_inj, di_dt, d_xn_, Q8_SLOT_XN, d_lo_inj_, M, hc_lr, hc_dim, stream_comp_);
+#ifdef Q4E_HAS_FUSED_HC
+        gpu_hc_scale_silu_split_q8(d_lo_inj_, d_lo_silu_, Q8_SLOT_LO, nullptr, M, hc_lr, hc, stream_comp_);
+#else
         gpu_hc_scale_silu(d_lo_inj_, d_lo_silu_, M, hc_lr, hc, stream_comp_);
+#endif
     }
+#ifdef Q4E_HAS_FUSED_HC
+    gpu_hc_up_gate_collapse_q8(w_up, up_dt, d_lo_silu_, Q8_SLOT_LO, d_xn_, mixed_out, Q8_SLOT_MIXED,
+                               d_gate_hc_, M, hc, n_embd, hc_lr, stream_comp_);
+#else
     gpu_linear_q8(w_up, up_dt, d_lo_silu_, Q8_SLOT_LO, d_gate_hc_, M, hc_dim, hc_lr, stream_comp_);
     gpu_hc_gate_collapse(d_xn_, d_gate_hc_, mixed_out, M, hc, n_embd, stream_comp_);
+#endif
 }
 
 // ============================================================================
@@ -2940,8 +3061,14 @@ void Qwen4Engine::enqueue_trunk_layer(int l, int M, bool use_mailbox, uint32_t m
     double t0 = 0, t1 = 0, t2 = 0, t3 = 0, t4 = 0, t5 = 0, t6 = 0, t7 = 0;
     pf_tic(t0); ev_rec(0);
 
-    // Pre-Attention Hyper-Connection Mix
-    run_hc_mix(M, W.hc_attn_norm, W.hc_attn_down_inject, W.hc_attn_down_inject_dt,
+    // Pre-Attention Hyper-Connection Mix (skip norm when fused into layer l-1's gpu_moe_wait_cpu_and_hc_combine!)
+#ifdef Q4E_HAS_FUSED_HC
+    const bool can_fuse_next_hc_norm = (use_mailbox && M >= 1 && M <= 8 && M < pcie_min_m_);
+    const void* pre_attn_norm = (can_fuse_next_hc_norm && l > 0 && l != cfg.ple_layer) ? nullptr : W.hc_attn_norm;
+#else
+    const void* pre_attn_norm = W.hc_attn_norm;
+#endif
+    run_hc_mix(M, pre_attn_norm, W.hc_attn_down_inject, W.hc_attn_down_inject_dt,
                W.hc_attn_up, W.hc_attn_up_dt, d_mixed_, d_inject_);
     if (probe_xl) {
         // (c) d_mixed_ after Layer l's Pre-Attn hc_attn_mix
@@ -3199,8 +3326,8 @@ void Qwen4Engine::enqueue_trunk_layer(int l, int M, bool use_mailbox, uint32_t m
         }
         ev_rec(9);
 
-        // 3. Wait-on-CPU (+ In-Graph PCIe-Share Accumulator for M>=7 multi-token suffix lookup!) + SharedExp Gate + HC Combine!
-        if (M >= 7) {
+        // 3. Wait-on-CPU (+ In-Graph PCIe-Share Accumulator for M >= pcie_min_m_) + SharedExp Gate + HC Combine!
+        if (M >= pcie_min_m_) {
             gpu_moe_wait_cpu_only(d_hot_disp_ + l, d_mailbox_ + l, l, mb_seq, stream_comp_, d_base_seq_ptr);
             gpu_expert_pcie_accum_in_graph(
                 d_pcie_disp_ + l, L,
@@ -3212,11 +3339,23 @@ void Qwen4Engine::enqueue_trunk_layer(int l, int M, bool use_mailbox, uint32_t m
                 d_inject_, W.cvec, opts_.cvec_scale,
                 d_hot_disp_ + l, d_mailbox_ + l, M, hc, n_embd, stream_comp_);
         } else {
+#ifdef Q4E_HAS_FUSED_HC
+            const bool fuse_next_norm = (can_fuse_next_hc_norm && (l + 1) < (int)cfg.n_layers && (l + 1) != cfg.ple_layer);
+            gpu_moe_wait_cpu_and_hc_combine(
+                d_res_hc_, d_moe_out_, d_shexp_out_, d_shexp_logit_,
+                d_inject_, W.cvec, opts_.cvec_scale,
+                d_hot_disp_ + l, d_mailbox_ + l,
+                l, M, hc, n_embd, mb_seq, stream_comp_, d_base_seq_ptr,
+                fuse_next_norm ? (const float*)layers_[l + 1].hc_attn_norm : nullptr,
+                fuse_next_norm ? d_xn_ : nullptr,
+                fuse_next_norm ? (int)Q8_SLOT_XN : -1);
+#else
             gpu_moe_wait_cpu_and_hc_combine(
                 d_res_hc_, d_moe_out_, d_shexp_out_, d_shexp_logit_,
                 d_inject_, W.cvec, opts_.cvec_scale,
                 d_hot_disp_ + l, d_mailbox_ + l,
                 l, M, hc, n_embd, mb_seq, stream_comp_, d_base_seq_ptr);
+#endif
         }
         ev_rec(10);
     } else {
@@ -3362,11 +3501,21 @@ void Qwen4Engine::process_mailbox_layer(int l, int M, uint32_t seq,
         }
     }
 
+    auto update_layer_crit = [&](double cpu_us, bool exposed) {
+        if (l < 0 || l >= (int)layer_crit_us_.size()) return;
+        if (exposed) {
+            layer_crit_us_[l] = 0.80f * layer_crit_us_[l] + 0.20f * (float)cpu_us;
+        } else {
+            layer_crit_us_[l] *= 0.90f;
+            if (layer_crit_us_[l] < 1.0f) layer_crit_us_[l] = 0.0f;
+        }
+    };
+
     uint64_t done_promo_mask[4] = {0, 0, 0, 0};
     if (n_cold_jobs > 0) {
         static const int pcie_div = std::getenv("Q4E_PCIE_DIV") ? std::atoi(std::getenv("Q4E_PCIE_DIV")) : 4;
         int n_pcie = 0;
-        if (cold_experts_registered_ && pcie_div > 0 && M >= 7 && n_cold_jobs >= 6) {
+        if (cold_experts_registered_ && pcie_div > 0 && M >= pcie_min_m_ && n_cold_jobs >= pcie_min_cold_) {
             n_pcie = std::min(4, std::max(1, n_cold_jobs / pcie_div));
             if (n_pcie >= n_cold_jobs) n_pcie = n_cold_jobs - 1;
         }
@@ -3422,8 +3571,10 @@ void Qwen4Engine::process_mailbox_layer(int l, int M, uint32_t seq,
                     }
                     if (v_idx >= 0) {
                         auto& victim = lc.slots[v_idx];
+                        float min_cold_sc = 0.95f, act_margin = 0.40f;
+                        layer_promo_thresholds(l, min_cold_sc, act_margin);
                         bool admit = (victim.exp_id < 0) ||
-                                     (cold_scores[ci] >= 0.95f && (min_sc < 0.45f || cold_scores[ci] >= min_sc + 0.40f));
+                                     (cold_scores[ci] >= min_cold_sc && (min_sc < 0.45f || cold_scores[ci] >= min_sc + act_margin));
                         if (admit) {
                             int32_t old_e = victim.exp_id;
                             dst_vram = victim.vram_ptr;
@@ -3479,14 +3630,22 @@ void Qwen4Engine::process_mailbox_layer(int l, int M, uint32_t seq,
             for (int i = 0; i < n_cold_jobs; ++i) {
                 if (!picked[i]) cpu_list[n_cpu_jobs++] = cold_list[i];
             }
+            auto t_cm0 = std::chrono::steady_clock::now();
             cpu_moe_.run_experts(mb.mixed_x, M, cpu_list, n_cpu_jobs, mb.cpu_out);
+            auto t_cm1 = std::chrono::steady_clock::now();
             Q4E_CUDA_CHECK(cudaEventSynchronize(ev_pcie_)); // pure Copy Engine event -> zero deadlock!
             layer_had_pcie_[l] = 1;
             mb.has_pcie = 1;
             std::atomic_ref<uint32_t> cpu_seq_ref(mb.cpu_seq);
             cpu_seq_ref.store(seq, std::memory_order_release);
+            update_layer_crit(std::chrono::duration<double, std::micro>(t_cm1 - t_cm0).count(), true);
             // Top up remaining ADAPT_FETCH=2 quota if PCIe-share promoted fewer than 2 experts!
             int max_p = (cold_experts_registered_ && M >= 2) ? 2 : 1;
+            if (crit_hot_enabled_ && crit_active_ && cold_experts_registered_) {
+                float cr = layer_crit_ratio(l);
+                if (cr >= 1.35f) max_p = 2;
+                else if (layer_crit_us_[l] < 15.0f || cr < 0.35f) max_p = 1;
+            }
             if (opts_.enable_dynamic_hot && n_ptr_upd < max_p) {
                 for (int p = n_ptr_upd; p < max_p; ++p) {
                     int bi = -1;
@@ -3513,7 +3672,12 @@ void Qwen4Engine::process_mailbox_layer(int l, int M, uint32_t seq,
                 Q4E_CUDA_CHECK(cudaEventRecord(ev_pcie_, stream_pcie_));
                 (void)cudaStreamQuery(stream_pcie_);
             }
+            const bool exposed = (n_cold_jobs >= 2);
+            auto t_cm0 = exposed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             cpu_moe_.run_experts(mb.mixed_x, M, cold_list, n_cold_jobs, mb.cpu_out);
+            const double cpu_us = exposed
+                ? std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t_cm0).count()
+                : 0.0;
             if (layer_had_pcie_[l]) {
                 Q4E_CUDA_CHECK(cudaEventSynchronize(ev_pcie_));
                 layer_had_pcie_[l] = 0;
@@ -3521,6 +3685,7 @@ void Qwen4Engine::process_mailbox_layer(int l, int M, uint32_t seq,
             mb.has_pcie = 0;
             std::atomic_ref<uint32_t> cpu_seq_ref(mb.cpu_seq);
             cpu_seq_ref.store(seq, std::memory_order_release);
+            update_layer_crit(cpu_us, exposed);
         }
     } else {
         if (layer_had_pcie_[l]) {
@@ -3538,11 +3703,17 @@ void Qwen4Engine::process_mailbox_layer(int l, int M, uint32_t seq,
             std::atomic_ref<uint32_t> cpu_seq_ref(mb.cpu_seq);
             cpu_seq_ref.store(seq, std::memory_order_release);
         }
+        update_layer_crit(0.0, false);
     }
 
     // LIVE ZERO-STALL ADAPT_FETCH=2: promote up to 2 remaining hot cold misses asynchronously!
     if (opts_.enable_dynamic_hot && n_promo_cands > 0) {
         int max_p = (cold_experts_registered_ && M >= 2) ? 2 : 1;
+        if (crit_hot_enabled_ && crit_active_ && cold_experts_registered_) {
+            float cr = layer_crit_ratio(l);
+            if (cr >= 1.35f) max_p = 2;
+            else if (layer_crit_us_[l] < 15.0f || cr < 0.35f) max_p = 1;
+        }
         int done_p = 0;
         for (int p = 0; p < max_p; ++p) {
             int bi = -1;
@@ -3579,8 +3750,13 @@ void Qwen4Engine::enqueue_final_head(int M, float* out_logits, bool capture_h_ne
         gpu_hc_grouped_rms_norm(src_hc, (const float*)out_hc_norm_, d_xn_, n_out, hc, n_embd, cfg.rms_eps, stream_comp_);
         gpu_linear_q8(out_hc_down_, out_hc_down_dt_, d_xn_, Q8_SLOT_XN, d_lo_inj_, n_out, (int)cfg.hc_low_rank, hc_dim, stream_comp_);
         gpu_hc_scale_silu(d_lo_inj_, d_lo_silu_, n_out, (int)cfg.hc_low_rank, hc, stream_comp_);
+#ifdef Q4E_HAS_FUSED_HC
+        gpu_hc_up_gate_collapse_q8(out_hc_up_, out_hc_up_dt_, d_lo_silu_, Q8_SLOT_LO, d_xn_, d_mixed_, Q8_SLOT_MIXED,
+                                   d_gate_hc_, n_out, hc, n_embd, (int)cfg.hc_low_rank, stream_comp_);
+#else
         gpu_linear_q8(out_hc_up_, out_hc_up_dt_, d_lo_silu_, Q8_SLOT_LO, d_gate_hc_, n_out, hc_dim, (int)cfg.hc_low_rank, stream_comp_);
         gpu_hc_gate_collapse(d_xn_, d_gate_hc_, d_mixed_, n_out, hc, n_embd, stream_comp_);
+#endif
         if (g_dec_ev_recorded && std::getenv("Q4E_PROF_DEC_OPS")) cudaEventRecord(g_dec_ev_head[0], stream_comp_);
         gpu_linear_q8(lm_head_, lm_head_dt_, d_mixed_, Q8_SLOT_MIXED, d_logits_, n_out, (int)cfg.n_vocab, n_embd, stream_comp_);
         if (g_dec_ev_recorded && std::getenv("Q4E_PROF_DEC_OPS")) cudaEventRecord(g_dec_ev_head[1], stream_comp_);
@@ -3750,6 +3926,7 @@ void Qwen4Engine::run_single_chunk(const int32_t* tokens, int M, float* out_logi
     // 3. M=1 Decode OR M=2..12 Verify CUDA Graph + Zero-Copy Mapped Mailbox Ultra-Fast Path!
     decode_step_++;
     step_promos_ = 0;
+    update_crit_ref();
     const bool mb_eligible = (M <= MAX_DEC_M && !opts_.force_gpu_moe && opts_.use_mapped_sync && !debug_layers_);
     const bool no_graph = (std::getenv("Q4E_PROF_DEC_OPS") != nullptr || std::getenv("Q4E_PROBE_XLAYER") != nullptr);
     const bool greedy_ver = (out_logits == nullptr && out_greedy_ids != nullptr && all_logits);
@@ -3931,7 +4108,7 @@ void Qwen4Engine::run_single_chunk(const int32_t* tokens, int M, float* out_logi
 
         auto tf0 = clk::now();
         Q4E_CUDA_CHECK(cudaStreamSynchronize(stream_comp_));
-        if (M >= 7) {
+        if (M >= pcie_min_m_) {
             bool any_pcie = false;
             for (int l = 0; l < n_layers; ++l) {
                 if (layer_had_pcie_[l]) {
@@ -4087,7 +4264,7 @@ void Qwen4Engine::run_single_chunk(const int32_t* tokens, int M, float* out_logi
 
         auto tf0 = clk::now();
         Q4E_CUDA_CHECK(cudaStreamSynchronize(stream_comp_));
-        if (M >= 7) {
+        if (M >= pcie_min_m_) {
             bool any_pcie = false;
             for (int l = 0; l < n_layers; ++l) {
                 if (layer_had_pcie_[l]) {
@@ -4603,8 +4780,14 @@ std::vector<int32_t> Qwen4Engine::generate(const std::vector<int32_t>& prompt_to
         // DFlash 2 Parallel Block-Diffusion Speculative Loop + Exact Block Verify!
         // =========================================================================
         const int B_init = std::clamp(opts_.dflash_block, 2, MAX_DFLASH_B);
-        const int max_b  = opts_.dflash_adaptive ? std::clamp(std::max(opts_.dflash_block, 4), 2, MAX_DFLASH_B) : B_init;
-        const int min_b  = 3;
+        const char* cs_env = std::getenv("Q4E_DFLASH_COST_SCHED");
+        const bool use_cost_sched = (!cs_env || !*cs_env) ? true : (std::atoi(cs_env) != 0);
+        const char* mb_env = std::getenv("Q4E_DFLASH_MAX_B");
+        const int env_max_b = (mb_env && *mb_env)
+            ? std::clamp(std::atoi(mb_env), 2, MAX_DFLASH_B)
+            : (use_cost_sched ? 5 : 4);
+        const int max_b  = opts_.dflash_adaptive ? std::clamp(std::max(opts_.dflash_block, env_max_b), 2, MAX_DFLASH_B) : B_init;
+        const int min_b  = use_cost_sched ? 2 : 3;
         int cur_B        = B_init;
         int win_prop[10] = {};
         int win_acc[10]  = {};
@@ -4613,6 +4796,14 @@ std::vector<int32_t> Qwen4Engine::generate(const std::vector<int32_t>& prompt_to
         int sum_prop     = 0;
         int sum_acc      = 0;
         int b_cooldown   = 0;
+        float ema_tps[MAX_DFLASH_B + 1]{};
+        float ema_ms[MAX_DFLASH_B + 1]{};
+        int   ema_cnt[MAX_DFLASH_B + 1]{};
+        int   probe_from_B    = 0;
+        float probe_ref_tps   = 0.0f;
+        int   probe_rem       = 0;
+        int   upshift_backoff = 0;
+        int   ar_fallback_rem = 0;
         const bool use_topk32 = (sp.temperature > 0.0f && sp.repeat_penalty == 1.0f &&
                                  sp.top_k > 0 && sp.top_k <= K_TOPK_FAST);
         std::vector<float> verify_logits;
@@ -4640,6 +4831,37 @@ std::vector<int32_t> Qwen4Engine::generate(const std::vector<int32_t>& prompt_to
                 }
                 forward_tokens(&next_tok, 1, logits.data());
                 next_tok = sample_next(logits.data());
+                continue;
+            }
+
+            if (ar_fallback_rem > 0) {
+                auto t_ar0 = std::chrono::steady_clock::now();
+                if (pending_ctx_len > 0) {
+                    dflash2_.ingest_context_taps(d_dflash_taps_, pending_ctx_len, pending_ctx_pos, stream_comp_);
+                    pending_ctx_len = 0;
+                }
+                b_hist[1]++;
+                forward_tokens(&next_tok, 1, logits.data());
+                next_tok = sample_next(logits.data());
+                auto t_ar1 = std::chrono::steady_clock::now();
+                double ar_ms = std::chrono::duration<double, std::milli>(t_ar1 - t_ar0).count();
+                const bool first_ar = ((dflash_b_warmed_mask_ & (1u << 1)) == 0u);
+                dflash_b_warmed_mask_ |= (1u << 1);
+                if (!first_ar && ar_ms > 0.05) {
+                    float ar_tps = (float)(1000.0 / ar_ms);
+                    float alpha  = (ema_cnt[1] < 3) ? (1.0f / (float)(ema_cnt[1] + 1)) : 0.25f;
+                    ema_ms[1]  = (ema_cnt[1] == 0) ? (float)ar_ms : (1.0f - alpha) * ema_ms[1]  + alpha * (float)ar_ms;
+                    ema_tps[1] = (ema_cnt[1] == 0) ? ar_tps       : (1.0f - alpha) * ema_tps[1] + alpha * ar_tps;
+                    ema_cnt[1]++;
+                }
+                ar_fallback_rem--;
+                if (ar_fallback_rem == 0) {
+                    cur_B = min_b;
+                    win_cnt = 0; win_idx = 0; sum_prop = 0; sum_acc = 0;
+                    std::memset(win_prop, 0, sizeof(win_prop));
+                    std::memset(win_acc, 0, sizeof(win_acc));
+                    b_cooldown = 4;
+                }
                 continue;
             }
 
@@ -4839,20 +5061,45 @@ std::vector<int32_t> Qwen4Engine::generate(const std::vector<int32_t>& prompt_to
             } else {
                 mtp_drafts   += (uint64_t)cur_k;
                 mtp_accepted += (uint64_t)accepted;
+            }
 
-                if (opts_.dflash_adaptive && B_init >= min_b && max_b >= 4 && B_cur == cur_B && cur_k > 0) {
-                    if (win_cnt == 10) {
-                        sum_prop -= win_prop[win_idx];
-                        sum_acc  -= win_acc[win_idx];
-                    } else {
-                        win_cnt++;
-                    }
-                    win_prop[win_idx] = cur_k;
-                    win_acc[win_idx]  = accepted;
-                    sum_prop += cur_k;
-                    sum_acc  += accepted;
-                    win_idx = (win_idx + 1 == 10) ? 0 : (win_idx + 1);
+            // Record verified Trunk taps [orig_pos .. orig_pos + accepted] for next DFlash 2 graph launch!
+            pending_ctx_pos = orig_pos;
+            pending_ctx_len = accepted + 1;
 
+            // Instant 0.18 ms DeltaNet/Conv/PLE Rollback ( replay uses capture_h_nextn=false -> preserves d_dflash_taps_! )
+            if (accepted < cur_k) {
+                if (accepted < ckpt_slots_) {
+                    rollback_recurrent_to_ckpt(accepted);
+                    pos_ = orig_pos + accepted + 1;
+                    history_tokens_.resize((size_t)pos_);
+                } else {
+                    rollback_recurrent_to_ckpt(ckpt_slots_ - 1);
+                    pos_ = orig_pos + ckpt_slots_;
+                    history_tokens_.resize((size_t)pos_);
+                    int replay_n = accepted - ckpt_slots_ + 1;
+                    run_single_chunk(ver_toks + ckpt_slots_, replay_n, nullptr,
+                                     /*capture_h_nextn=*/false, /*all_logits=*/false, /*save_ckpts=*/false);
+                }
+            }
+            auto t_rb1 = std::chrono::steady_clock::now();
+
+            if (!used_lookup && opts_.dflash_adaptive && B_init >= min_b &&
+                (use_cost_sched ? (max_b > min_b) : (max_b >= 4)) && B_cur == cur_B && cur_k > 0) {
+                if (win_cnt == 10) {
+                    sum_prop -= win_prop[win_idx];
+                    sum_acc  -= win_acc[win_idx];
+                } else {
+                    win_cnt++;
+                }
+                win_prop[win_idx] = cur_k;
+                win_acc[win_idx]  = accepted;
+                sum_prop += cur_k;
+                sum_acc  += accepted;
+                win_idx = (win_idx + 1 == 10) ? 0 : (win_idx + 1);
+
+                if (!use_cost_sched) {
+                    // Legacy acceptance-only adaptive scheduler (Q4E_DFLASH_COST_SCHED=0)
                     if (b_cooldown > 0) {
                         b_cooldown--;
                     } else if (win_cnt >= 5) {
@@ -4876,26 +5123,103 @@ std::vector<int32_t> Qwen4Engine::generate(const std::vector<int32_t>& prompt_to
                             b_cooldown = 3;
                         }
                     }
-                }
-            }
-
-            // Record verified Trunk taps [orig_pos .. orig_pos + accepted] for next DFlash 2 graph launch!
-            pending_ctx_pos = orig_pos;
-            pending_ctx_len = accepted + 1;
-
-            // Instant 0.18 ms DeltaNet/Conv/PLE Rollback ( replay uses capture_h_nextn=false -> preserves d_dflash_taps_! )
-            if (accepted < cur_k) {
-                if (accepted < ckpt_slots_) {
-                    rollback_recurrent_to_ckpt(accepted);
-                    pos_ = orig_pos + accepted + 1;
-                    history_tokens_.resize((size_t)pos_);
                 } else {
-                    rollback_recurrent_to_ckpt(ckpt_slots_ - 1);
-                    pos_ = orig_pos + ckpt_slots_;
-                    history_tokens_.resize((size_t)pos_);
-                    int replay_n = accepted - ckpt_slots_ + 1;
-                    run_single_chunk(ver_toks + ckpt_slots_, replay_n, nullptr,
-                                     /*capture_h_nextn=*/false, /*all_logits=*/false, /*save_ckpts=*/false);
+                    // Throughput-driven cost scheduler (Q4E_DFLASH_COST_SCHED=1): measures true committed_tokens / (t_df + t_ver + t_rb)
+                    const double step_ms = std::chrono::duration<double, std::milli>(t_rb1 - t_df0).count();
+                    const int committed_tokens = accepted + 1;
+                    const uint32_t warm_bits = (1u << cur_B) | (1u << (16 + M_ver));
+                    const bool first_for_b = ((dflash_b_warmed_mask_ & warm_bits) != warm_bits);
+                    dflash_b_warmed_mask_ |= warm_bits;
+                    if (!first_for_b && step_ms > 0.05) {
+                        const float step_tps = (float)(1000.0 * (double)committed_tokens / step_ms);
+                        const float alpha    = (ema_cnt[cur_B] < 3) ? (1.0f / (float)(ema_cnt[cur_B] + 1)) : 0.25f;
+                        ema_ms[cur_B]  = (ema_cnt[cur_B] == 0) ? (float)step_ms : (1.0f - alpha) * ema_ms[cur_B]  + alpha * (float)step_ms;
+                        ema_tps[cur_B] = (ema_cnt[cur_B] == 0) ? step_tps       : (1.0f - alpha) * ema_tps[cur_B] + alpha * step_tps;
+                        ema_cnt[cur_B]++;
+                    }
+
+                    if (upshift_backoff > 0) upshift_backoff--;
+
+                    if (probe_rem > 0) {
+                        if (!first_for_b) probe_rem--;
+                        if (probe_rem == 0) {
+                            if (ema_cnt[cur_B] > 0 && probe_ref_tps > 0.0f && ema_tps[cur_B] > probe_ref_tps * 1.01f) {
+                                b_cooldown = 4;
+                                upshift_backoff = 0;
+                            } else {
+                                cur_B = std::clamp(probe_from_B, min_b, max_b);
+                                b_cooldown = 4;
+                                upshift_backoff = 14;
+                            }
+                            probe_from_B  = 0;
+                            probe_ref_tps = 0.0f;
+                        }
+                    } else if (b_cooldown > 0) {
+                        b_cooldown--;
+                    } else if (win_cnt >= 5) {
+                        const float acc_rate = (float)sum_acc / (float)std::max(1, sum_prop);
+                        const float avg_acc  = (float)sum_acc / (float)win_cnt;
+                        int  next_B = cur_B;
+                        bool start_probe = false;
+
+                        if (cur_B >= 5) {
+                            const bool tps_worse = (ema_cnt[cur_B] >= 2 && ema_cnt[cur_B - 1] >= 2 &&
+                                                    ema_tps[cur_B] < ema_tps[cur_B - 1] * 0.99f);
+                            const bool lat_spike = (ema_cnt[cur_B] >= 2 && ema_cnt[cur_B - 1] >= 2 &&
+                                                    ema_ms[cur_B] > ema_ms[cur_B - 1] * 1.35f && acc_rate < 0.85f);
+                            if (acc_rate < 0.70f || tps_worse || lat_spike) {
+                                next_B = cur_B - 1;
+                                upshift_backoff = 12;
+                            } else if (cur_B < max_b && upshift_backoff == 0 && win_cnt >= 8 &&
+                                       acc_rate > 0.84f && ema_cnt[cur_B] >= 3) {
+                                next_B = cur_B + 1;
+                                start_probe = true;
+                            }
+                        } else if (cur_B == 4) {
+                            const bool tps_worse = (ema_cnt[4] >= 3 && ema_cnt[3] >= 2 &&
+                                                    ema_tps[4] < ema_tps[3] * 0.97f && acc_rate < 0.75f);
+                            const bool lat_spike = (ema_cnt[4] >= 3 && ema_cnt[3] >= 2 &&
+                                                    ema_ms[4] > ema_ms[3] * 1.35f && acc_rate < 0.72f);
+                            if (acc_rate < 0.62f || tps_worse || lat_spike) {
+                                next_B = 3;
+                            } else if (max_b >= 5 && upshift_backoff == 0 && win_cnt >= 8 &&
+                                       acc_rate > 0.78f && ema_cnt[4] >= 3) {
+                                next_B = 5;
+                                start_probe = true;
+                            }
+                        } else if (cur_B == 3) {
+                            const bool tps_worse = (ema_cnt[3] >= 3 && ema_cnt[2] >= 2 &&
+                                                    ema_tps[3] < ema_tps[2] * 0.96f && acc_rate < 0.58f);
+                            if (acc_rate < 0.42f || tps_worse) {
+                                next_B = 2;
+                            } else if (max_b >= 4 && win_cnt >= 7 && acc_rate > 0.72f && avg_acc >= 1.35f) {
+                                next_B = 4;
+                                ema_cnt[4] = 0;
+                            }
+                        } else if (cur_B == 2) {
+                            if (win_cnt >= 6 && acc_rate < 0.30f &&
+                                (ema_cnt[1] == 0 || ema_tps[1] >= ema_tps[2] * 0.98f)) {
+                                ar_fallback_rem = 12;
+                            } else if (max_b >= 3 && win_cnt >= 6 && acc_rate > 0.60f) {
+                                next_B = 3;
+                                ema_cnt[3] = 0;
+                            }
+                        }
+
+                        if (ar_fallback_rem == 0 && next_B != cur_B) {
+                            next_B = std::clamp(next_B, min_b, max_b);
+                            if (start_probe && next_B > cur_B) {
+                                probe_from_B  = cur_B;
+                                probe_ref_tps = ema_tps[cur_B];
+                                probe_rem     = 4;
+                                ema_cnt[next_B] = 0;
+                                cur_B = next_B;
+                            } else {
+                                cur_B = next_B;
+                                b_cooldown = 3;
+                            }
+                        }
+                    }
                 }
             }
 
@@ -5781,6 +6105,7 @@ void Qwen4Engine::run_mtp_step(const int32_t* tokens, const float* d_h_in, int M
 int Qwen4Engine::rebalance_hot_experts(int max_swaps) {
     if (residency_.empty() || layer_cache_.empty() || max_swaps <= 0) return 0;
     wait_adapt_copies();
+    update_crit_ref();
     const auto& cfg = idx_.cfg;
     const int n_exp = (int)cfg.n_expert;
 
@@ -5790,6 +6115,20 @@ int Qwen4Engine::rebalance_hot_experts(int max_swaps) {
     for (int l = 0; l < (int)cfg.n_layers; ++l) {
         const auto& lc = layer_cache_[l];
         if (lc.slots.empty()) continue;
+
+        float reb_margin = 0.22f;
+        float crit_mult  = 1.0f;
+        if (crit_hot_enabled_ && crit_active_ && l < (int)layer_crit_us_.size()) {
+            const float cr = layer_crit_ratio(l);
+            if (layer_crit_us_[l] < 15.0f || cr < 0.35f) {
+                reb_margin = 0.32f;
+                crit_mult  = 0.70f;
+            } else if (cr > 1.15f) {
+                const float boost = std::clamp((cr - 1.0f) * 0.25f, 0.0f, 0.30f);
+                reb_margin = 0.22f - 0.20f * boost; // down to 0.16f
+                crit_mult  = std::clamp(0.75f + 0.50f * cr, 1.0f, 1.80f);
+            }
+        }
 
         std::vector<std::pair<float, int>> hots, colds;
         const int s_begin = (cold_q3k_active_ || tier_a_dedup_) ? lc.n_tier_a : 0;
@@ -5821,9 +6160,10 @@ int Qwen4Engine::rebalance_hot_experts(int max_swaps) {
 
         size_t np = std::min(hots.size(), colds.size());
         for (size_t i = 0; i < np; ++i) {
-            if (colds[i].first < hots[i].first + 0.22f) break;
+            if (colds[i].first < hots[i].first + reb_margin) break;
             int s = hots[i].second;
-            cands.push_back({l, s, lc.slots[s].exp_id, colds[i].second, colds[i].first - std::max(0.0f, hots[i].first)});
+            cands.push_back({l, s, lc.slots[s].exp_id, colds[i].second,
+                             (colds[i].first - std::max(0.0f, hots[i].first)) * crit_mult});
         }
     }
 
