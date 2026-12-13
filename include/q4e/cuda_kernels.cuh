@@ -6,6 +6,8 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 
+#define Q4E_HAS_FUSED_HC 1
+
 namespace q4e {
 
 // Pre-allocate internal DevQ8_1 scratch buffers (required before CUDA Graph capture!)
@@ -89,6 +91,16 @@ void gpu_hc_combine(float* res_hc, const float* block_out, const float* inject,
 void gpu_hc_combine_and_norm(float* res_hc, const float* block_out, const float* inject,
                              const float* next_w_norm, float* xn_out,
                              int M, int hc, int n_embd, float eps, cudaStream_t stream);
+
+// Fused Single-CTA HC scale+SiLU+split + direct Q8_1 quantization into lo_q8_slot
+void gpu_hc_scale_silu_split_q8(const float* lo_inject, float* lo_silu, int lo_q8_slot,
+                                float* inject, int M, int hc_lr, int hc, cudaStream_t stream);
+
+// Fused HC up-projection (Q6_K) + sigmoid gate collapse + direct Q8_1 quantization into mixed_q8_slot
+void gpu_hc_up_gate_collapse_q8(const void* w_up, DType up_dt, const float* lo_silu, int lo_q8_slot,
+                                const float* d_xn, float* d_mixed_out, int mixed_q8_slot,
+                                float* d_gate_tmp, int M, int hc, int n_embd, int hc_lr,
+                                cudaStream_t stream);
 
 // Layer-1 PLE (Per-Layer N-gram Embedding)
 // conv_w is [kern, hc_dim] in F16 or BF16; conv_state is [hist, hc_dim] FP32 (hist = (kern-1)*dil = 9)
@@ -317,7 +329,9 @@ void gpu_moe_wait_cpu_and_hc_combine(
     const float* inject, const float* cvec, float cvec_scale,
     const GpuHotDispatch* d_disp, const MoeMailboxSlot* d_mb_mapped,
     int layer, int M, int hc, int n_embd, uint32_t seq, cudaStream_t stream,
-    const uint32_t* d_base_seq_ptr = nullptr);
+    const uint32_t* d_base_seq_ptr = nullptr,
+    const float* next_hc_attn_norm = nullptr, float* d_xn_out = nullptr, int xn_q8_slot = -1,
+    float eps = 1e-6f);
 
 // Borrowed Prefill Q8_1 Activation Scratch (eliminates permanent VRAM allocs & CUDA Graph recaptures!)
 void gpu_set_prefill_q8_scratch(void* d_buf, size_t n_blocks, size_t mixed_blocks = 0);
