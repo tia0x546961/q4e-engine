@@ -282,12 +282,12 @@ private:
     size_t   tok_embd_alloc_bytes_ = 0;
     bool     tok_embd_registered_  = false;
     void*    d_tok_embd_mapped_    = nullptr; // GPU zero-copy mapped pointer to tok_embd_ptr_
-    uint8_t* cold_experts_ram_ = nullptr; // RAM mirror of cold experts (Tier-A dedup ~12.6 GiB 4-bit OR ~10.6 GiB P1 Q3_K!)
+    uint8_t* cold_experts_ram_ = nullptr; // RAM mirror of cold experts (default Full 16.25 GiB 4-bit, opt-in Tier-A dedup ~12.6 GiB, or ~10.6 GiB P1 Q3_K)
     size_t   cold_experts_bytes_ = 0;
     size_t   cold_experts_alloc_bytes_ = 0;
     bool     cold_experts_registered_ = false;
     bool     cold_q3k_active_ = false;               // P1: true when CPU cold experts use Planar Q3_K SOA + 4-bit NVMe pread promotions
-    bool     tier_a_dedup_ = false;                  // Zero-loss 4-bit Tier-A dedup: Tier-A permanent in VRAM (ram_ptr=nullptr), saves ~3.6 GiB DDR5!
+    bool     tier_a_dedup_ = false;                  // Opt-in (Q4E_TIER_A_DEDUP=1) 4-bit Tier-A dedup: Tier-A permanent in VRAM (ram_ptr=nullptr), saves ~3.6 GiB DDR5
     int      experts_4bit_fd_ = -1;                  // Persistent O_RDONLY fd to 4-bit experts.q4e for lossless VRAM loads/promotions
     std::vector<ExpertLayerLayout> cold_expert_layouts_; // P1: per-layer layout matching cold_experts_ram_ (Q3_K or original 4-bit)
     uint8_t* h_pin_adapt_stage_[8]{};                // P1: 8-slot pinned staging ring for 4-bit NVMe->VRAM ADAPT_FETCH promotions

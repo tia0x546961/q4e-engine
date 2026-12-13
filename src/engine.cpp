@@ -919,14 +919,16 @@ void Qwen4Engine::load_experts_exclusive() {
                compact_q3k_bytes / (1024.0 * 1024.0 * 1024.0),
                (total_4bit_bytes - compact_q3k_bytes) / (1024.0 * 1024.0 * 1024.0));
     } else {
+        const char* dedup_env    = std::getenv("Q4E_TIER_A_DEDUP");
         const char* full_ram_env = std::getenv("Q4E_FULL_RAM_MIRROR");
         const bool force_full_ram = (full_ram_env && std::atoi(full_ram_env) != 0);
+        const bool enable_dedup   = (dedup_env && std::atoi(dedup_env) != 0) && !force_full_ram;
 
-        if (!force_full_ram) {
-            // Default Zero-Loss 4-bit Mode: Tier-A Deduplicated Pinned Cold RAM!
+        if (enable_dedup) {
+            // Opt-in Zero-Loss 4-bit Mode (Q4E_TIER_A_DEDUP=1): Tier-A Deduplicated Pinned Cold RAM!
             // Tier-A permanent VRAM experts are streamed straight from experts.q4e -> VRAM (ram_ptr=nullptr, 0 B DDR5).
             // Only non-Tier-A (cold + evictable Tier-B) 4-bit experts are loaded into compact pinned DDR5 (~12.6 GiB,
-            // saving ~3.6 GiB DDR5 with 0.0000 KL loss while keeping cold_experts_registered_=true for 4-Wave TC prefill!).
+            // saving ~3.6 GiB DDR5 on low-RAM hosts; note --dynamic-hot adapts only across Tier-B slots).
             tier_a_dedup_ = true;
 
             // Pass 1: Assign Tier-A/Tier-B slots and stream permanent Tier-A experts straight into VRAM
@@ -1021,14 +1023,16 @@ void Qwen4Engine::load_experts_exclusive() {
                 }
             }
 
-            printf("[q4e] Read-Only VRAM Cache: %zu slots (%.2f GiB, %.1f%% | TierA=%zu TierB=%zu borrow=%.0f MiB) | Tier-A Dedup 4-bit Cold RAM: %.2f GiB (saved %.2f GiB DDR5, pinned=%s)\n",
+            printf("[q4e] Read-Only VRAM Cache: %zu slots (%.2f GiB, %.1f%% | TierA=%zu TierB=%zu borrow=%.0f MiB) | Opt-in Tier-A Dedup 4-bit Cold RAM: %.2f GiB (saved %.2f GiB DDR5, pinned=%s)\n",
                    n_hot_tot, total_vram_alloc / (1024.0 * 1024.0 * 1024.0), 100.0 * n_hot_tot / total_exps,
                    n_ta_tot, n_tb_tot, tier_b_bytes / (1024.0 * 1024.0),
                    compact_4bit_bytes / (1024.0 * 1024.0 * 1024.0),
                    (total_4bit_bytes - compact_4bit_bytes) / (1024.0 * 1024.0 * 1024.0),
                    cold_experts_registered_ ? "YES" : "NO");
         } else {
-            // Opt-in Legacy Full 16.25 GiB 4-bit Canonical RAM Mirror (Q4E_FULL_RAM_MIRROR=1)
+            // Default Full 16.25 GiB 4-bit Canonical RAM Mirror (--dynamic-hot adapts across ALL VRAM slots;
+            // opt-in Q4E_TIER_A_DEDUP=1 on low-RAM hosts to save ~3.6 GiB DDR5, overridden by Q4E_FULL_RAM_MIRROR=1).
+            tier_a_dedup_ = false;
             std::vector<size_t> layer_ram_off(cfg.n_layers, 0);
             size_t total_ram_bytes = 0;
             for (uint32_t l = 0; l < cfg.n_layers; ++l) {
@@ -1094,7 +1098,7 @@ void Qwen4Engine::load_experts_exclusive() {
                 }
             }
 
-            printf("[q4e] Read-Only VRAM Cache: %zu slots (%.2f GiB, %.1f%% | TierA=%zu TierB=%zu borrow=%.0f MiB) | Full RAM mirror: %.2f GiB (pinned=%s)\n",
+            printf("[q4e] Read-Only VRAM Cache: %zu slots (%.2f GiB, %.1f%% | TierA=%zu TierB=%zu borrow=%.0f MiB) | Full 4-bit RAM mirror: %.2f GiB (pinned=%s)\n",
                    n_hot_tot, total_vram_alloc / (1024.0 * 1024.0 * 1024.0), 100.0 * n_hot_tot / total_exps,
                    n_ta_tot, n_tb_tot, tier_b_bytes / (1024.0 * 1024.0),
                    total_ram_bytes / (1024.0 * 1024.0 * 1024.0),
