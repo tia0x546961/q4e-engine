@@ -35,6 +35,16 @@ enum Q8Slot : int {
     Q8_SLOT_ATTN_OUT = 3, // written by deltanet_gated_norm & qsa_sparse_attn_gated
 };
 
+// Quantized activation block for hardware __dp4a / INT8 TC GEMV (32 elems: 32 int8 + float d + float sum)
+struct DevQ8_1 {
+    float  d;
+    float  s;
+    int8_t qs[32];
+};
+static_assert(sizeof(DevQ8_1) == 40);
+
+const DevQ8_1* gpu_get_q8_slot_or_quantize(const float* X, int q8_slot, int M, int K, cudaStream_t stream);
+
 // Quantized / Dense linear projection: Y[M, N] = X[M, K] @ W[N, K]^T
 void gpu_linear(const void* W, DType dt, const float* X, float* Y,
                 int M, int N, int K, cudaStream_t stream);
@@ -129,7 +139,8 @@ void gpu_deltanet_conv_silu_l2_gate(
     float* beta_out,         // [M, H_v]
     int M, int H_k, int H_v, int S, int kern, float eps,
     cudaStream_t stream,
-    float* ckpt_base = nullptr, size_t ckpt_stride_elems = 0, int max_ckpts = 0);
+    float* ckpt_base = nullptr, size_t ckpt_stride_elems = 0, int max_ckpts = 0,
+    float* commit_conv_out = nullptr);
 
 void gpu_deltanet_recurrence_gated_norm(
     const float* q,          // [M, H_k, S]
@@ -143,7 +154,18 @@ void gpu_deltanet_recurrence_gated_norm(
     float* out,              // [M, H_v * S]
     int M, int H_k, int H_v, int S, int conv_dim, float eps,
     cudaStream_t stream,
-    uint16_t* ckpt_base = nullptr, size_t ckpt_stride_elems = 0, int max_ckpts = 0);
+    uint16_t* ckpt_base = nullptr, size_t ckpt_stride_elems = 0, int max_ckpts = 0,
+    bool read_only_state = false);
+
+// Deferred All-Layer DeltaNet + Conv Commit (0.19 ms flat for any n_commit in 1..MAX_DEC_M; zero 40-layer replays!)
+void gpu_deltanet_commit_deferred(
+    uint16_t* ssm_pool, float* conv_pool,
+    const float* commit_k, const float* commit_v,
+    const float* commit_g, const float* commit_beta,
+    const float* commit_conv,
+    int n_recr, int n_commit, int max_m,
+    int H_k, int H_v, int S, int conv_dim,
+    cudaStream_t stream);
 
 // Full Attention + QSA Lightning Indexer (10 layers + optional blk.40 MTP)
 void gpu_qsa_qkv_norm_imrope_kv_store(
@@ -164,7 +186,8 @@ void gpu_qsa_qkv_norm_imrope_kv_store(
     int n_head, int n_head_kv, int head_dim, int rope_dim,
     float rope_freq_base, float eps,
     cudaStream_t stream,
-    const int32_t* d_pos_ptr = nullptr);
+    const int32_t* d_pos_ptr = nullptr,
+    size_t kv_chunk_stride = 0);
 
 // QSA Lightning Indexer: updates raw_k cache, pools newly completed kpool=4 blocks,
 // computes QSA top-k block indices + incomplete tail for each token m in [0..M-1].
@@ -203,7 +226,8 @@ void gpu_qsa_sparse_attn_gated(
     cudaStream_t stream,
     const int32_t* d_pos_ptr = nullptr,
     uint16_t* kv_fp16_tmp = nullptr,
-    int kv_fp16_cap = 0);
+    int kv_fp16_cap = 0,
+    size_t kv_chunk_stride = 0);
 
 // MoE Router (Softmax over 256 logits + Top-8 + Renormalize)
 void gpu_moe_router_topk(const float* logits, int32_t* top_ids, float* top_weights,
@@ -285,11 +309,15 @@ void gpu_shexp_gate_up_silu(const void* W_gate, DType g_dt, const void* W_up, DT
                             int q8_slot = -1);
 
 // Fused Multi-Hot-Expert Forward (reads GpuHotDispatch directly on GPU — ZERO host roundtrip!)
+// Optional fused rank==2 MoE LoRA down-projection (eliminates separate atomicAdd LoRA kernel on all LoRA layers!)
 void gpu_expert_multi_forward_soa(
     const GpuHotDispatch* d_disp, const ExpertLayerLayout& L,
     const float* X_all, float* d_inter_all, float* d_moe_out,
     int M, int n_embd, int n_ff, int max_hot_slots, cudaStream_t stream,
-    int q8_slot = -1);
+    int q8_slot = -1,
+    const void* lora_a_all = nullptr, const void* lora_b_all = nullptr,
+    DType lora_dt = DType::F16, int lora_rank = 0, float lora_scale = 0.0f,
+    float* d_lora_h = nullptr);
 
 // 3D MoE Routed Expert Down-Projection LoRA accumulators (F16 / BF16 / F32, rank <= 64)
 void gpu_expert_multi_lora_down_accum(
@@ -373,6 +401,33 @@ struct TopKLogitPair {
 void gpu_argmax_and_prob(const float* d_logits, int V, ArgmaxProbResult* d_out, cudaStream_t stream);
 void gpu_argmax_batch(const float* d_logits, int M, int V, int32_t* d_out_ids, cudaStream_t stream);
 void gpu_topk32_batch(const float* d_logits, int M, int V, TopKLogitPair* d_out, cudaStream_t stream);
+
+// Stage 3: Blackwell INT8 Tensor Core decode linear (M=2..16, Q6_K m16n8k16 + Q5_K/Q8_0 m16n8k32 + PDL)
+template <bool ACCUM>
+bool gpu_dec_tc_linear_dispatch(const void* W, DType dt, const DevQ8_1* xq, float* Y,
+                                int M, int N, int K, float scale, cudaStream_t stream);
+
+// Stage 4: Blackwell FP16 Tensor Core NVFP4 decode linear + fused gate/up/SiLU (M=2..15, native E2M1/E4M3->F16x2 + m16n8k16)
+template <bool ACCUM>
+bool gpu_dec_tc_nvfp4_dispatch(const void* W, const float* X, float* Y,
+                               int M, int N, int K, float scale, cudaStream_t stream);
+bool gpu_dec_tc_nvfp4_gate_up_silu(const void* W_gate, const void* W_up,
+                                   const float* X, float* inter_out,
+                                   int M, int N, int K, cudaStream_t stream);
+
+// Stage 1: Blackwell 1-bit vproxy two-stage LM head (INT8 TC screen + deduplicated exact NVFP4/Q6_K rescore)
+bool   gpu_vhead_supported(DType lm_head_dt, int n_embd, int n_vocab);
+size_t gpu_vhead_proxy_bytes(int n_vocab);
+size_t gpu_vhead_scratch_bytes();
+void   gpu_vhead_pack_1bit(const void* d_lm_head, DType lm_head_dt, int n_vocab,
+                           void* d_vproxy, cudaStream_t stream);
+// mode: 0 = full logits into d_logits, 1 = greedy argmax into d_out_ag, 2 = topk32 into d_out_topk
+void   gpu_vhead_forward(const void* d_vproxy, const void* d_lm_head, DType lm_head_dt,
+                         const float* d_x_fp32, int q8_slot,
+                         float* d_logits, void* d_vscratch,
+                         int M, int n_vocab, int n_embd,
+                         int mode, int32_t* d_out_ag, TopKLogitPair* d_out_topk,
+                         cudaStream_t stream);
 
 // Boot-time in-place Q8_0 / NVFP4 dense LoRA weight fusion (eliminates runtime kernel launches -> 0.000 ms overhead!)
 void gpu_fuse_lora_q8_0(void* d_w_q8_0, const void* d_lora_a, const void* d_lora_b,

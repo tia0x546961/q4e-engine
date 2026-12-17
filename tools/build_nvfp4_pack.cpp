@@ -71,10 +71,12 @@ void pwrite_exact(int fd, const void* buf, size_t nbytes, uint64_t offset) {
     }
 }
 
-enum class PackMode { Full, Sweetspot, SweetspotHead, Head, HeadShexp, MixedQ5, MixedQ6 };
+enum class PackMode { Full, Sweetspot, SweetspotHead, Head, HeadShexp, MixedQ5, MixedQ6, HybridLowKurt, HybridLowKurtHC, HybridShexp, HybridShexpHC };
 
 bool is_mixed_mode(PackMode mode) {
-    return mode == PackMode::MixedQ5 || mode == PackMode::MixedQ6;
+    return mode == PackMode::MixedQ5 || mode == PackMode::MixedQ6 ||
+           mode == PackMode::HybridLowKurt || mode == PackMode::HybridLowKurtHC ||
+           mode == PackMode::HybridShexp || mode == PackMode::HybridShexpHC;
 }
 
 std::string_view block_suffix(const std::string& name) {
@@ -91,19 +93,74 @@ bool is_dense_lora_target(const std::string& name) {
            sfx == "ffn_down_shexp.weight";
 }
 
-// Determine target dtype and raw-passthrough policy for mixed-q5 / mixed-q6 modes:
-//   - output.weight                                      -> NVFP4 (-123.2 MB)
-//   - ssm_out, attn_q, attn_output, ffn_*_shexp          -> Q5_K (mixed-q5) or Q6_K (mixed-q6)
-//   - hc_*_down_inject, attn_k, attn_v, ple_key, ple_val -> Q6_K (-71.1 MB)
-//   - attn_qkv_gate (imatrix Q5_K), hc_*_up (imatrix Q6_K) & all small F32/F16/BF16/Q8_0 -> raw passthrough!
+// Determine target dtype and raw-passthrough policy for mixed-q5 / mixed-q6 / hybrid-lowkurt(-hc) modes:
+//   - mixed-q6:          output -> NVFP4; ssm_out/attn_q/o/shexp/hc_down/k/v/ple -> Q6_K; routers F32
+//   - hybrid-lowkurt:    HIGH-KURTOSIS DeltaNet (attn_qkv_gate Q5_K, ssm_out Q6_K) + HC + PLE stay Q5_K/Q6_K;
+//                        LOW-KURTOSIS QSA (attn_q/k/v/output) + SharedExp (ffn_*_shexp) + output -> 1st-gen NVFP4!
+//   - hybrid-lowkurt-hc: same as hybrid-lowkurt + hc_*_down_inject -> 1st-gen NVFP4 (hc_*_up stays Q6_K for fused kernel!)
+//   - router_q8=true:    ffn_gate_inp (40 routers) -> 1st-gen Q8_0 (-58.75 MiB VRAM reclaimed!)
 q4e::DType choose_mixed_target_dtype(const std::string& name, const q4e::PackedTensorDesc& d,
-                                     PackMode mode, bool& out_passthrough) {
+                                     PackMode mode, bool router_q8, bool& out_passthrough) {
+    std::string_view sfx = block_suffix(name);
+    if (router_q8 && sfx == "ffn_gate_inp.weight" && d.ndim >= 2 && (d.dims[0] % 32) == 0) {
+        out_passthrough = false;
+        return q4e::DType::Q8_0;
+    }
     if (d.ndim >= 2 && (d.dims[0] % 256) == 0) {
         if (name == "output.weight") {
             out_passthrough = false;
             return q4e::DType::NVFP4;
         }
-        std::string_view sfx = block_suffix(name);
+        if (mode == PackMode::HybridShexp || mode == PackMode::HybridShexpHC) {
+            if (sfx == "ffn_gate_shexp.weight" ||
+                sfx == "ffn_up_shexp.weight" ||
+                sfx == "ffn_down_shexp.weight") {
+                out_passthrough = false;
+                return q4e::DType::NVFP4;
+            }
+            if (sfx == "hc_attn_down_inject.weight" ||
+                sfx == "hc_ffn_down_inject.weight") {
+                out_passthrough = false;
+                return (mode == PackMode::HybridShexpHC) ? q4e::DType::NVFP4 : q4e::DType::Q6_K;
+            }
+            if (sfx == "ssm_out.weight" ||
+                sfx == "attn_q.weight" ||
+                sfx == "attn_k.weight" ||
+                sfx == "attn_v.weight" ||
+                sfx == "attn_output.weight" ||
+                sfx == "ple_key.weight" ||
+                sfx == "ple_value.weight") {
+                out_passthrough = false;
+                return q4e::DType::Q6_K;
+            }
+            out_passthrough = true;
+            return d.dtype;
+        }
+        if (mode == PackMode::HybridLowKurt || mode == PackMode::HybridLowKurtHC) {
+            if (sfx == "attn_q.weight" ||
+                sfx == "attn_k.weight" ||
+                sfx == "attn_v.weight" ||
+                sfx == "attn_output.weight" ||
+                sfx == "ffn_gate_shexp.weight" ||
+                sfx == "ffn_up_shexp.weight" ||
+                sfx == "ffn_down_shexp.weight") {
+                out_passthrough = false;
+                return q4e::DType::NVFP4;
+            }
+            if (sfx == "hc_attn_down_inject.weight" ||
+                sfx == "hc_ffn_down_inject.weight") {
+                out_passthrough = false;
+                return (mode == PackMode::HybridLowKurtHC) ? q4e::DType::NVFP4 : q4e::DType::Q6_K;
+            }
+            if (sfx == "ssm_out.weight" ||
+                sfx == "ple_key.weight" ||
+                sfx == "ple_value.weight") {
+                out_passthrough = false;
+                return q4e::DType::Q6_K;
+            }
+            out_passthrough = true;
+            return d.dtype;
+        }
         if (sfx == "ssm_out.weight" ||
             sfx == "attn_q.weight" ||
             sfx == "attn_output.weight" ||
@@ -656,8 +713,8 @@ int main(int argc, char** argv) {
     if (argc < 3) {
         std::fprintf(stderr,
                      "Usage: %s <src_pack_dir> <dst_pack_dir> [--threads N] "
-                     "[--mode sweetspot|sweetspot-head|full|head|head-shexp|mixed-q5|mixed-q6] "
-                     "[--hf-bf16 <bf16_dense_only.safetensors>] [--head-q8] "
+                     "[--mode sweetspot|sweetspot-head|full|head|head-shexp|mixed-q5|mixed-q6|hybrid-lowkurt|hybrid-lowkurt-hc] "
+                     "[--hf-bf16 <bf16_dense_only.safetensors>] [--head-q8] [--router-q8] "
                      "[--fuse-lora <lora.gguf>] [--lora-scale <float>]\n",
                      argv[0]);
         return 1;
@@ -668,6 +725,7 @@ int main(int argc, char** argv) {
     PackMode mode = PackMode::Sweetspot;
     std::string hf_bf16_path;
     bool upgrade_head_q8 = false;
+    bool router_q8 = false;
     std::string fuse_lora_path;
     float lora_scale = 1.0f;
 
@@ -684,9 +742,13 @@ int main(int argc, char** argv) {
             else if (m == "head-shexp") mode = PackMode::HeadShexp;
             else if (m == "mixed-q5") mode = PackMode::MixedQ5;
             else if (m == "mixed-q6") mode = PackMode::MixedQ6;
+            else if (m == "hybrid-lowkurt") mode = PackMode::HybridLowKurt;
+            else if (m == "hybrid-lowkurt-hc") mode = PackMode::HybridLowKurtHC;
+            else if (m == "hybrid-shexp") mode = PackMode::HybridShexp;
+            else if (m == "hybrid-shexp-hc") mode = PackMode::HybridShexpHC;
             else {
                 std::fprintf(stderr,
-                             "Unknown --mode '%s' (expected sweetspot|sweetspot-head|full|head|head-shexp|mixed-q5|mixed-q6)\n",
+                             "Unknown --mode '%s' (expected sweetspot|sweetspot-head|full|head|head-shexp|mixed-q5|mixed-q6|hybrid-lowkurt|hybrid-lowkurt-hc)\n",
                              m.c_str());
                 return 1;
             }
@@ -694,6 +756,8 @@ int main(int argc, char** argv) {
             hf_bf16_path = argv[++i];
         } else if (arg == "--head-q8") {
             upgrade_head_q8 = true;
+        } else if (arg == "--router-q8") {
+            router_q8 = true;
         } else if (arg == "--fuse-lora" && i + 1 < argc) {
             fuse_lora_path = argv[++i];
         } else if (arg == "--lora-scale" && i + 1 < argc) {
@@ -764,7 +828,7 @@ int main(int argc, char** argv) {
             bool to_nvfp4 = false;
 
             if (is_mixed_mode(mode)) {
-                target_dt = choose_mixed_target_dtype(d.name, d, mode, raw_passthrough);
+                target_dt = choose_mixed_target_dtype(d.name, d, mode, router_q8, raw_passthrough);
                 if (has_lora) raw_passthrough = false;
                 to_nvfp4 = (target_dt == q4e::DType::NVFP4);
             } else {

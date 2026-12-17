@@ -10,3 +10,4 @@
 /bench/layer_*.txt
 /bench/pfN_*.txt
 /bench/gdb*.log
+/bench/buckwell_mig/

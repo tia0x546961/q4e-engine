@@ -280,6 +280,8 @@ struct ServerState {
     std::string default_model = "qwen4-35b-a3b";
     std::vector<std::string> model_aliases;
     std::vector<int32_t> default_stop_ids;
+    int32_t think_end_token_id = -1;
+    std::vector<int32_t> think_close_tokens;
 };
 
 struct BusyGuard {
@@ -289,7 +291,8 @@ struct BusyGuard {
 };
 
 q4e::SamplingParams parse_sampling_params(const q4e::Json& req, const ServerState& st,
-                                          int prompt_len, std::vector<std::string>& stop_strings) {
+                                          int prompt_len, bool enable_thinking,
+                                          std::vector<std::string>& stop_strings) {
     q4e::SamplingParams sp;
     // Qwen4 default sampling params when omitted
     sp.temperature    = 0.6f;
@@ -297,7 +300,7 @@ q4e::SamplingParams parse_sampling_params(const q4e::Json& req, const ServerStat
     sp.top_k          = 20;
     sp.min_p          = 0.0f;
     sp.repeat_penalty = 1.0f;
-    sp.max_tokens     = 4096;
+    sp.max_tokens     = 16384;
     sp.seed           = (uint64_t)std::chrono::high_resolution_clock::now().time_since_epoch().count();
     sp.stop_token_ids = st.default_stop_ids;
 
@@ -322,6 +325,34 @@ q4e::SamplingParams parse_sampling_params(const q4e::Json& req, const ServerStat
     }
 
     sp.max_tokens = std::clamp(sp.max_tokens, 1, max_avail);
+
+    // Optional hard cap on thinking tokens before forcing </think> so reasoning cannot consume all max_tokens
+    int thinking_budget = 0;
+    if (const auto* j = req.find("thinking_token_budget"); j && j->is_number()) {
+        thinking_budget = (int)j->as_int();
+    } else if (const auto* kw = req.find("chat_template_kwargs"); kw && kw->is_object()) {
+        if (const auto* jb = kw->find("thinking_token_budget"); jb && jb->is_number()) {
+            thinking_budget = (int)jb->as_int();
+        }
+    }
+    if (thinking_budget <= 0) {
+        if (const auto* th = req.find("thinking"); th && th->is_object()) {
+            if (const auto* bt = th->find("budget_tokens"); bt && bt->is_number()) {
+                thinking_budget = (int)bt->as_int();
+            }
+        } else if (const auto* rs = req.find("reasoning"); rs && rs->is_object()) {
+            if (const auto* mt = rs->find("max_tokens"); mt && mt->is_number()) {
+                thinking_budget = (int)mt->as_int();
+            }
+        }
+    }
+    const int close_len = (int)st.think_close_tokens.size();
+    if (enable_thinking && thinking_budget > 0 && st.think_end_token_id >= 0 &&
+        close_len > 0 && thinking_budget + close_len < sp.max_tokens) {
+        sp.thinking_budget    = thinking_budget;
+        sp.think_end_token_id = st.think_end_token_id;
+        sp.think_close_tokens = st.think_close_tokens;
+    }
 
     auto add_stop = [&](const q4e::Json* sj) {
         if (!sj) return;
@@ -434,9 +465,10 @@ void handle_props(int fd, ServerState& st) {
     modalities["audio"]  = false;
 
     q4e::Json efforts = q4e::Json::array();
+    efforts.push_back("off");
     efforts.push_back("low");
-    efforts.push_back("medium");
     efforts.push_back("high");
+    efforts.push_back("xhigh");
 
     q4e::Json caps = q4e::Json::object();
     caps["supports_tools"]               = true;
@@ -584,7 +616,7 @@ void handle_openai_chat(int fd, const HttpRequest& http_req, ServerState& st) {
     }
 
     std::vector<std::string> stop_strings;
-    q4e::SamplingParams sp = parse_sampling_params(req, st, total_prompt_tokens, stop_strings);
+    q4e::SamplingParams sp = parse_sampling_params(req, st, total_prompt_tokens, rendered.enable_thinking, stop_strings);
 
     uint64_t seq = g_req_seq.fetch_add(1, std::memory_order_relaxed);
     int64_t created_ts = (int64_t)std::time(nullptr);
@@ -761,9 +793,10 @@ void handle_openai_chat(int fd, const HttpRequest& http_req, ServerState& st) {
         ckpt_offsets.empty() ? nullptr : &ckpt_offsets,
         ckpt_offsets.empty() ? std::function<void(int)>{} : on_ckpt);
 
+    const bool hit_length = (!client_aborted && !hit_stop_str && (int)generated.size() >= sp.max_tokens);
     if (!client_aborted && !hit_stop_str) {
         deltas.clear();
-        parser.finish(deltas);
+        parser.finish(deltas, hit_length);
         if (!deltas.empty()) {
             if (!emit_deltas(deltas) && !hit_stop_str) client_aborted = true;
         }
@@ -775,10 +808,10 @@ void handle_openai_chat(int fd, const HttpRequest& http_req, ServerState& st) {
     }
 
     const char* finish_reason = "stop";
-    if (!all_tool_calls.empty()) {
-        finish_reason = "tool_calls";
-    } else if (!hit_stop_str && (int)generated.size() >= sp.max_tokens) {
+    if (hit_length) {
         finish_reason = "length";
+    } else if (!all_tool_calls.empty()) {
+        finish_reason = "tool_calls";
     }
 
     // Usage object
@@ -856,9 +889,10 @@ void handle_openai_chat(int fd, const HttpRequest& http_req, ServerState& st) {
     double dec_tps = (timing.decode_ms  > 0) ? (timing.decode_tokens  * 1000.0 / timing.decode_ms)  : 0.0;
     double mtp_pct = (timing.mtp_drafts > 0) ? (100.0 * timing.mtp_accepted / timing.mtp_drafts) : 0.0;
     std::fprintf(stderr,
-                 "[q4e] POST /v1/chat/completions | prompt=%d (cache=%d, new=%d @ %.1f t/s) | gen=%d @ %.1f t/s (MTP %.1f%%) | finish=%s%s\n",
+                 "[q4e] POST /v1/chat/completions | prompt=%d (cache=%d, new=%d @ %.1f t/s) | gen=%d @ %.1f t/s (MTP %.1f%%) | finish=%s%s%s\n",
                  total_prompt_tokens, cached_tokens, timing.prefill_tokens, pf_tps,
                  timing.decode_tokens, dec_tps, mtp_pct, finish_reason,
+                 timing.thinking_budget_hit ? " [think_cap]" : "",
                  client_aborted ? " [aborted]" : "");
 }
 
@@ -894,7 +928,7 @@ void handle_anthropic_messages(int fd, const HttpRequest& http_req, ServerState&
     }
 
     std::vector<std::string> stop_strings;
-    q4e::SamplingParams sp = parse_sampling_params(req, st, total_prompt_tokens, stop_strings);
+    q4e::SamplingParams sp = parse_sampling_params(req, st, total_prompt_tokens, rendered.enable_thinking, stop_strings);
 
     uint64_t seq = g_req_seq.fetch_add(1, std::memory_order_relaxed);
     int64_t created_ts = (int64_t)std::time(nullptr);
@@ -1134,9 +1168,10 @@ void handle_anthropic_messages(int fd, const HttpRequest& http_req, ServerState&
         ckpt_offsets.empty() ? nullptr : &ckpt_offsets,
         ckpt_offsets.empty() ? std::function<void(int)>{} : on_ckpt);
 
+    const bool hit_length = (!client_aborted && !hit_stop_str && (int)generated.size() >= sp.max_tokens);
     if (!client_aborted && !hit_stop_str) {
         deltas.clear();
-        parser.finish(deltas);
+        parser.finish(deltas, hit_length);
         if (!deltas.empty()) {
             if (!emit_deltas(deltas) && !hit_stop_str) client_aborted = true;
         }
@@ -1147,12 +1182,12 @@ void handle_anthropic_messages(int fd, const HttpRequest& http_req, ServerState&
     }
 
     const char* stop_reason = "end_turn";
-    if (!all_tool_calls.empty()) {
+    if (hit_length) {
+        stop_reason = "max_tokens";
+    } else if (!all_tool_calls.empty()) {
         stop_reason = "tool_use";
     } else if (hit_stop_str) {
         stop_reason = "stop_sequence";
-    } else if ((int)generated.size() >= sp.max_tokens) {
-        stop_reason = "max_tokens";
     }
 
     if (stream) {
@@ -1223,9 +1258,10 @@ void handle_anthropic_messages(int fd, const HttpRequest& http_req, ServerState&
     double dec_tps = (timing.decode_ms  > 0) ? (timing.decode_tokens  * 1000.0 / timing.decode_ms)  : 0.0;
     double mtp_pct = (timing.mtp_drafts > 0) ? (100.0 * timing.mtp_accepted / timing.mtp_drafts) : 0.0;
     std::fprintf(stderr,
-                 "[q4e] POST /v1/messages | prompt=%d (cache=%d, new=%d @ %.1f t/s) | gen=%d @ %.1f t/s (MTP %.1f%%) | stop=%s%s\n",
+                 "[q4e] POST /v1/messages | prompt=%d (cache=%d, new=%d @ %.1f t/s) | gen=%d @ %.1f t/s (MTP %.1f%%) | stop=%s%s%s\n",
                  total_prompt_tokens, cached_tokens, timing.prefill_tokens, pf_tps,
                  timing.decode_tokens, dec_tps, mtp_pct, stop_reason,
+                 timing.thinking_budget_hit ? " [think_cap]" : "",
                  client_aborted ? " [aborted]" : "");
 }
 
@@ -1415,6 +1451,14 @@ int main(int argc, char** argv) {
     };
     add_stop_tok("<|im_end|>");
     add_stop_tok("<|endoftext|>");
+
+    st.think_end_token_id = st.engine.tokenizer().token_to_id("</think>");
+    if (st.think_end_token_id >= 0) {
+        st.think_close_tokens = st.engine.tokenizer().encode("\n</think>\n\n", true);
+        if (st.think_close_tokens.empty()) {
+            st.think_close_tokens.push_back(st.think_end_token_id);
+        }
+    }
 
     if (cache_mb > 0) {
         // Stable model+config signature so persisted NVMe snapshots are only reused by compatible engine configs

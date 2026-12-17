@@ -1070,7 +1070,7 @@ void DFlash2Drafter::init_vocab_shortlist(
     // 5. Allocate Q4_0 shortlist weights + IDs + TopK scratch on GPU and quantize one-time on GPU!
     size_t q4_bytes   = (size_t)shortlist_k_ * 64 * sizeof(BlockQ4_0);
     size_t ids_bytes  = (size_t)shortlist_k_ * sizeof(int32_t);
-    size_t cand_bytes = (size_t)MAX_DFLASH_B * 32 * K_TOPK_FAST * sizeof(TopKLogitPair);
+    size_t cand_bytes = (size_t)MAX_DFLASH_B * DFLASH_SHORT_CHUNKS * K_TOPK_FAST * sizeof(TopKLogitPair);
     Q4E_DF_CUDA_CHECK(cudaMalloc(&d_short_lm_head_q4_, q4_bytes));
     Q4E_DF_CUDA_CHECK(cudaMalloc(&d_short_ids_, ids_bytes));
     Q4E_DF_CUDA_CHECK(cudaMalloc(&d_short_topk_cand_, cand_bytes));
@@ -1136,6 +1136,17 @@ void DFlash2Drafter::enqueue_propose_body(
     const int gamma = B - 1;
     const bool use_nvfp4 = (linear_dtype_ == DType::NVFP4);
 
+    static const bool prof_df = [] {
+        const char* e = std::getenv("Q4E_PROF_DFLASH");
+        return (e && *e && std::atoi(e) != 0);
+    }();
+    static cudaEvent_t ev[12]{};
+    if (prof_df && !ev[0]) {
+        for (int i = 0; i < 12; ++i) cudaEventCreate(&ev[i]);
+    }
+    auto ev_rec = [&](int idx) { if (prof_df) cudaEventRecord(ev[idx], stream); };
+
+    ev_rec(0);
     Q4E_DF_CUDA_CHECK(cudaMemcpyAsync(d_params_, h_params_, sizeof(DFlashGraphParams),
                                       cudaMemcpyHostToDevice, stream));
 
@@ -1164,6 +1175,7 @@ void DFlash2Drafter::enqueue_propose_body(
             }
         }
     }
+    ev_rec(1);
 
     // 2. Noise Block Input Embeddings [anchor_token, MASK x (B - 1)]
     if (d_tok_embd_mapped != nullptr) {
@@ -1183,31 +1195,38 @@ void DFlash2Drafter::enqueue_propose_body(
     for (int l = 0; l < 5; ++l) {
         const auto& L = layers_[(size_t)l];
 
+        if (l == 0) ev_rec(5);
         // Attention Dynamic Conv Prepare (kernel_projection stays Q8_0 for acceptance rate!)
         gpu_dflash_linear_q8_0(L.attn_conv_proj, d_q8_act_, d_conv_coeff_, B, 512, 2048, nullptr, stream);
         if (use_nvfp4) {
             gpu_dflash_conv_prepare(d_norm_, d_conv_coeff_, L.attn_conv_base0, d_conv_mid_, B, 2048, stream);
+            if (l == 0) ev_rec(6);
 
             // Fused QKV (NVFP4) + q/k RMSNorm + 128-dim NeOX RoPE + Sliding-Window GQA (-> FP32) + O Proj (NVFP4)
             gpu_linear(L.qkv_proj, DType::NVFP4, d_conv_mid_, d_qkv_, B, 2560, 2048, stream);
             gpu_dflash_qkv_rope_kv_store(
                 d_qkv_, L.q_norm, L.k_norm, d_inv_freq_, d_q_, L.kv_k_ring, L.kv_v_ring,
                 d_params_, B, cfg_.rms_norm_eps, stream);
+            if (l == 0) ev_rec(7);
             gpu_dflash_gqa_attn(
                 d_q_, L.kv_k_ring, L.kv_v_ring, d_part_m_, d_part_l_, d_part_o_, d_attn_out_,
                 d_params_, B, cfg_.sliding_window, stream);
+            if (l == 0) ev_rec(8);
             gpu_linear(L.o_proj, DType::NVFP4, d_attn_out_, d_proj_out_, B, 2048, 2048, stream);
         } else {
             gpu_dflash_conv_prepare_q8(d_norm_, d_conv_coeff_, L.attn_conv_base0, d_q8_act_, B, 2048, stream);
+            if (l == 0) ev_rec(6);
 
             // Fused QKV (Q8_0) + q/k RMSNorm + 128-dim NeOX RoPE + Sliding-Window GQA (-> d_q8_act_) + O Proj (Q8_0)
             gpu_dflash_linear_q8_0(L.qkv_proj, d_q8_act_, d_qkv_, B, 2560, 2048, nullptr, stream);
             gpu_dflash_qkv_rope_kv_store(
                 d_qkv_, L.q_norm, L.k_norm, d_inv_freq_, d_q_, L.kv_k_ring, L.kv_v_ring,
                 d_params_, B, cfg_.rms_norm_eps, stream);
+            if (l == 0) ev_rec(7);
             gpu_dflash_gqa_attn_q8(
                 d_q_, L.kv_k_ring, L.kv_v_ring, d_part_m_, d_part_l_, d_part_o_, d_q8_act_,
                 d_params_, B, cfg_.sliding_window, stream);
+            if (l == 0) ev_rec(8);
             gpu_dflash_linear_q8_0(L.o_proj, d_q8_act_, d_proj_out_, B, 2048, 2048, nullptr, stream);
         }
 
@@ -1215,6 +1234,7 @@ void DFlash2Drafter::enqueue_propose_body(
         gpu_dflash_conv_finish_add_rmsnorm_q8(
             d_proj_out_, d_conv_coeff_, L.attn_conv_base1, d_res_, L.post_attn_norm, d_norm_, d_q8_act_,
             B, 2048, cfg_.rms_norm_eps, stream);
+        if (l == 0) ev_rec(9);
 
         // MLP Dynamic Conv Prepare (kernel_projection stays Q8_0 for acceptance rate!)
         gpu_dflash_linear_q8_0(L.mlp_conv_proj, d_q8_act_, d_conv_coeff_, B, 512, 2048, nullptr, stream);
@@ -1224,12 +1244,14 @@ void DFlash2Drafter::enqueue_propose_body(
             // Fused Blackwell NVFP4 SwiGLU MLP (gate + up + SiLU -> FP32 d_mlp_g_) + NVFP4 Down Proj
             gpu_shexp_gate_up_silu(L.gate_proj, DType::NVFP4, L.up_proj, DType::NVFP4,
                                    d_conv_mid_, d_mlp_g_, d_mlp_u_, B, 6144, 2048, stream);
+            if (l == 0) ev_rec(10);
             gpu_linear(L.down_proj, DType::NVFP4, d_mlp_g_, d_proj_out_, B, 2048, 6144, stream);
         } else {
             gpu_dflash_conv_prepare_q8(d_norm_, d_conv_coeff_, L.mlp_conv_base0, d_q8_act_, B, 2048, stream);
 
             // Fused SwiGLU MLP (6144 -> d_q8_mlp_) + Down Proj
             gpu_dflash_gate_up_silu_q8(L.gate_proj, L.up_proj, d_q8_act_, d_q8_mlp_, B, 6144, 2048, stream);
+            if (l == 0) ev_rec(10);
             gpu_dflash_linear_q8_0(L.down_proj, d_q8_mlp_, d_proj_out_, B, 2048, 6144, nullptr, stream);
         }
 
@@ -1239,9 +1261,11 @@ void DFlash2Drafter::enqueue_propose_body(
         gpu_dflash_conv_finish_add_rmsnorm_q8(
             d_proj_out_, d_conv_coeff_, L.mlp_conv_base1, d_res_, next_nw, next_fp32_out, d_q8_act_,
             B, 2048, cfg_.rms_norm_eps, stream);
+        if (l == 0) ev_rec(11);
     }
 
     // 4. Shared Target LM Head (Q4_0 Shortlist or Full Fallback) + Exact Top-32 + Selector Hidden Projection on rows 1..B-1!
+    ev_rec(2);
     const DFlashQ8_1* d_pred_h_q8 = d_q8_act_ + 64;
     if (shortlist_k_ > 0 && d_short_lm_head_q4_ != nullptr && d_short_ids_ != nullptr) {
         gpu_dflash_shortlist_lm_head_topk32(
@@ -1257,6 +1281,7 @@ void DFlash2Drafter::enqueue_propose_body(
                                     gamma * n_vocab, stream);
         gpu_topk32_batch(d_draft_logits_, gamma, n_vocab, d_draft_topk_, stream);
     }
+    ev_rec(3);
     gpu_dflash_linear_q8_0(sel_hidden_proj_q8_, d_pred_h_q8, d_sel_h_, gamma, 256, 2048, nullptr, stream);
 
     Q4E_DF_CUDA_CHECK(cudaMemcpyAsync(h_pin_topk_, d_draft_topk_,
@@ -1265,6 +1290,27 @@ void DFlash2Drafter::enqueue_propose_body(
     Q4E_DF_CUDA_CHECK(cudaMemcpyAsync(h_pin_sel_h_, d_sel_h_,
                                       (size_t)gamma * 256 * sizeof(float),
                                       cudaMemcpyDeviceToHost, stream));
+    ev_rec(4);
+    if (prof_df) {
+        cudaStreamSynchronize(stream);
+        float t_ctx = 0, t_layers = 0, t_short = 0, t_tail = 0, t_tot = 0;
+        float l_conv = 0, l_qkv = 0, l_gqa = 0, l_o = 0, l_gu = 0, l_dn = 0;
+        cudaEventElapsedTime(&t_ctx,    ev[0], ev[1]);
+        cudaEventElapsedTime(&t_layers, ev[1], ev[2]);
+        cudaEventElapsedTime(&t_short,  ev[2], ev[3]);
+        cudaEventElapsedTime(&t_tail,   ev[3], ev[4]);
+        cudaEventElapsedTime(&t_tot,    ev[0], ev[4]);
+        cudaEventElapsedTime(&l_conv,   ev[5], ev[6]);
+        cudaEventElapsedTime(&l_qkv,    ev[6], ev[7]);
+        cudaEventElapsedTime(&l_gqa,    ev[7], ev[8]);
+        cudaEventElapsedTime(&l_o,      ev[8], ev[9]);
+        cudaEventElapsedTime(&l_gu,     ev[9], ev[10]);
+        cudaEventElapsedTime(&l_dn,     ev[10], ev[11]);
+        std::fprintf(stderr, "  [df-ops B=%d] ctx=%.0f layers=%.0f (L0: conv=%.0f qkv=%.0f gqa=%.0f o=%.0f gu=%.0f dn=%.0f) short=%.0f tail=%.0f | tot=%.0fus\n",
+                     B, t_ctx * 1000.0f, t_layers * 1000.0f,
+                     l_conv * 1000.0f, l_qkv * 1000.0f, l_gqa * 1000.0f, l_o * 1000.0f, l_gu * 1000.0f, l_dn * 1000.0f,
+                     t_short * 1000.0f, t_tail * 1000.0f, t_tot * 1000.0f);
+    }
 }
 
 int DFlash2Drafter::propose_block(
@@ -1337,7 +1383,11 @@ int DFlash2Drafter::propose_block(
         graph_gen_ = cur_gen;
     }
 
-    if (d_pending_taps != nullptr) {
+    static const bool prof_df_no_graph = [] {
+        const char* e = std::getenv("Q4E_PROF_DFLASH");
+        return (e && *e && std::atoi(e) != 0);
+    }();
+    if (d_pending_taps != nullptr && !prof_df_no_graph) {
         if (!graphs_[B] || graph_taps_ptr_[B] != d_pending_taps) {
             if (graphs_[B]) { cudaGraphExecDestroy(graphs_[B]); graphs_[B] = nullptr; }
             Q4E_DF_CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -1352,7 +1402,7 @@ int DFlash2Drafter::propose_block(
         }
         Q4E_DF_CUDA_CHECK(cudaGraphLaunch(graphs_[B], stream));
     } else {
-        enqueue_propose_body(B, nullptr, d_tok_embd_mapped, tok_embd_dt,
+        enqueue_propose_body(B, d_pending_taps, d_tok_embd_mapped, tok_embd_dt,
                              n_vocab, pad_token_id, d_lm_head, lm_head_dt, stream);
     }
 

@@ -56,7 +56,7 @@ public:
     Qwen4StreamParser(bool starts_in_thinking, ToolSchemaMap schemas = {}, std::string id_prefix = "call_");
 
     void feed(std::string_view raw_bytes, std::vector<StreamDelta>& out);
-    void finish(std::vector<StreamDelta>& out);
+    void finish(std::vector<StreamDelta>& out, bool truncated = false);
 
     bool has_tool_calls() const { return tool_call_count_ > 0; }
     int  tool_call_count() const { return tool_call_count_; }

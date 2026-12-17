@@ -43,7 +43,7 @@ struct EngineOptions {
     bool   dflash_adaptive = true;  // 10-round sliding-window adaptive DFlash 2 block size B
     int    dflash_shortlist = 40960;// DFlash 2 Q4_0 draft vocab shortlist size (0 or >=n_vocab = full lm_head)
     float  cold_skip_min_w = 0.0f;  // cache-aware cold expert router skip threshold for rank k>=1 (0=off)
-    int    lookup_max_t    = 9;     // max verify tokens (1+drafts) for prompt/history suffix lookup (0=off)
+    int    lookup_max_t    = 12;    // max verify tokens (1+drafts) for prompt/history suffix lookup & hybrid relay (0=off)
     bool   enable_dynamic_hot = true;  // Live zero-stall ADAPT_FETCH read-only VRAM cache promotion
     bool   use_cold_q3k    = false; // P1 (opt-in via --cold-q3k): load experts_cold_q3k.q4e, saves ~5.7 GiB DDR5 but fails KL gate (meanKL 0.169 vs 0.041)
     bool   use_mapped_sync = true;  // M2: zero-copy pinned mapped buffers for GPU<->CPU MoE
@@ -57,8 +57,11 @@ struct SamplingParams {
     float   min_p          = 0.0f;
     float   repeat_penalty = 1.0f;
     int     max_tokens     = 256;
+    int     thinking_budget = 0;    // >0: cap thinking tokens before forcing think_close_tokens
+    int32_t think_end_token_id = -1;
     uint64_t seed          = 42;
     std::vector<int32_t> stop_token_ids;
+    std::vector<int32_t> think_close_tokens;
 };
 
 struct StepTiming {
@@ -66,6 +69,7 @@ struct StepTiming {
     double decode_ms  = 0.0;
     int    prefill_tokens = 0;
     int    decode_tokens  = 0;
+    bool   thinking_budget_hit = false;
     uint64_t gpu_expert_hits  = 0;
     uint64_t cpu_expert_hits  = 0;
     uint64_t cold_skipped     = 0;
@@ -115,7 +119,9 @@ public:
     bool forward_tokens(const int32_t* tokens, int n_tokens, float* out_logits, bool capture_h_nextn = false,
                         std::function<bool(int, int)> on_chunk = nullptr,
                         const std::vector<int>* ckpt_offsets = nullptr,
-                        std::function<void(int)> on_ckpt = nullptr);
+                        std::function<void(int)> on_ckpt = nullptr,
+                        int32_t* out_greedy_id = nullptr,
+                        TopKLogitPair* out_topk32 = nullptr);
 
     // Single-token decode step (optimized M2 fast path!)
     void decode_one(int32_t token, float* out_logits);
@@ -230,15 +236,17 @@ private:
         int32_t  cache_slot = -1;      // index in layer_cache_[l].slots, or -1
     };
     struct VramCacheSlot {
-        uint8_t* vram_ptr = nullptr;
-        int32_t  exp_id   = -1;        // [0..n_expert-1], or -1 if empty
-        bool     tier_b   = false;     // true if in borrowable prefill scratch tail
-        bool     borrowed = false;     // true while temporarily lent to M>16 prefill
+        uint8_t* vram_ptr     = nullptr;
+        int32_t  exp_id       = -1;    // [0..n_expert-1], or -1 if empty
+        bool     tier_b       = false; // true if in borrowable prefill scratch tail
+        bool     borrowed     = false; // true while temporarily lent to M>16 prefill or growing KV
+        bool     is_kv_borrow = false; // true if Tier-C slot borrowed from elastic VRAM KV chunks
     };
     struct LayerCache {
         std::vector<VramCacheSlot> slots;
         int n_tier_a = 0;
         int n_tier_b = 0;
+        int n_tier_c = 0;
     };
 
     EngineOptions opts_{};
@@ -271,6 +279,7 @@ private:
     float*          d_pcie_out_      = nullptr; // unused placeholder (kept nullptr)
     float*          d_pcie_inter_    = nullptr; // [MAX_HOT_SLOTS * n_ff_exp]
     void*           d_pcie_q8_inter_ = nullptr; // [MAX_HOT_SLOTS * (n_ff_exp / 32)] DevQ8_1
+    float*          d_moe_lora_h_    = nullptr; // [MAX_HOT_SLOTS * 2] rank-2 MoE LoRA intermediate (768 B)
     GpuHotDispatch* h_pin_pcie_disp_ = nullptr;
     GpuHotDispatch* d_pcie_disp_     = nullptr; // [n_layers] in VRAM (L2-cached, zero PCIe polling!)
     uint8_t         layer_had_pcie_[64]{};
@@ -293,7 +302,13 @@ private:
     uint8_t* h_pin_adapt_stage_[8]{};                // P1: 8-slot pinned staging ring for 4-bit NVMe->VRAM ADAPT_FETCH promotions
 
     // GPU weights
-    uint8_t* dense_vram_ = nullptr;       // ~2.0 GiB
+    uint8_t* dense_vram_ = nullptr;       // ~2.0 GiB (minus output.weight when Q4E_HEAD_HOST=1)
+    uint8_t* lm_head_host_ = nullptr;     // Mapped pinned host RAM for output.weight when Q4E_HEAD_HOST=1
+    size_t   lm_head_host_bytes_ = 0;
+    void*    vhead_proxy_ = nullptr;      // 76.7 MiB VRAM 1-bit vproxy (wq + FP8 E4M3 scales + row_scales)
+    void*    vhead_scratch_ = nullptr;    // 1.58 MiB VRAM two-stage vhead scratch (tile_max + hist + cands)
+    bool     vhead_enabled_ = false;      // Q4E_VHEAD_1BIT (default 1)
+    bool     vhead_full_logits_ = false;  // Q4E_VHEAD_FULL_LOGITS (default 0 -> exact scan for full-logits callers)
     uint8_t* xlayer_router_q8_vram_ = nullptr; // P0: optional 20.75 MiB Q8_0 shadow router pool (allocated only if Q4E_XLAYER_PF=1)
     uint8_t* hot_experts_vram_ = nullptr; // ~3.5-3.9 GiB read-only VRAM cache (Tier A + borrowable Tier B)
     size_t   hot_experts_bytes_ = 0;
@@ -368,12 +383,19 @@ private:
     bool has_h_last_ = false;
     std::vector<int32_t> history_tokens_;
 
-    // Contiguous pools for instant single-call D2D MTP rollback (0.12 ms!)
+    // Contiguous pools for instant single-call D2D MTP rollback (0.12 ms!) or Deferred Commit (~0.19 ms, -80 MB VRAM!)
     uint16_t* ssm_pool_       = nullptr;   // [30 * 1 MB] = 30 MB BF16
     float*    conv_pool_      = nullptr;   // [30 * 98 KB] = 3 MB
-    uint16_t* ssm_ckpt_pool_  = nullptr;   // [K * 30 * 1 MB] BF16 (only if MTP/DFlash2 active)
-    float*    conv_ckpt_pool_ = nullptr;   // [K * 30 * 98 KB]
+    uint16_t* ssm_ckpt_pool_  = nullptr;   // [K * 30 * 1 MB] BF16 (legacy Q4E_DEFERRED_COMMIT=0 only)
+    float*    conv_ckpt_pool_ = nullptr;   // [K * 30 * 98 KB] (legacy Q4E_DEFERRED_COMMIT=0 only)
     float*    ple_ckpt_pool_  = nullptr;   // [K * 295 KB]
+    // Deferred DeltaNet/Conv verify replay tape (20.7 MB total vs 104 MB 3-slot ckpts; covers M=1..12 with 0 replays!)
+    bool      deferred_commit_ = false;
+    float*    d_commit_k_      = nullptr;  // [n_recr, MAX_DEC_M, H_k * S]
+    float*    d_commit_v_      = nullptr;  // [n_recr, MAX_DEC_M, H_v * S]
+    float*    d_commit_g_      = nullptr;  // [n_recr, MAX_DEC_M, H_v]
+    float*    d_commit_beta_   = nullptr;  // [n_recr, MAX_DEC_M, H_v]
+    float*    d_commit_conv_   = nullptr;  // [n_recr, MAX_DEC_M, conv_dim]
     int       ckpt_slots_     = 0;
     size_t    ssm_one_elems_  = 0;
     size_t    conv_one_elems_ = 0;
@@ -382,7 +404,14 @@ private:
     std::vector<float*>    conv_states_;   // [30] views into conv_pool_
     float* ple_conv_state_ = nullptr;      // [9, 8192] FP32 (295 KB)
 
-    std::vector<void*> kv_k_vram_;         // [10] up to vram_kv_cap tokens
+    static constexpr int kKVChunkTokens = 4096;
+    uint8_t* kv_pool_vram_        = nullptr; // Single contiguous elastic KV pool [kv_n_chunks_ * kv_chunk_stride_]
+    size_t   kv_layer_chunk_bytes_= 0;       // Aligned bytes for 4096 tokens of 1 layer's K or V
+    size_t   kv_chunk_stride_     = 0;       // Bytes per 4096-token KV chunk across all full-attn layers K+V (0 = disabled)
+    int      kv_n_chunks_         = 0;
+    int      kv_chunks_owned_     = 0;       // Chunks [0 .. kv_chunks_owned_-1] owned by KV; rest borrowed by Tier-C!
+
+    std::vector<void*> kv_k_vram_;         // [10] up to vram_kv_cap tokens (constant chunk-0 base ptrs!)
     std::vector<void*> kv_v_vram_;
     std::vector<void*> kv_k_spill_ram_;    // optional pinned mapped RAM for pos >= vram_kv_cap
     std::vector<void*> kv_v_spill_ram_;
@@ -578,6 +607,8 @@ private:
     size_t compute_prefill_arena_bytes(int M, int kv_fp16_cap = 0) const;
     int  enter_prefill_borrow(int want_M);
     void exit_prefill_borrow();
+    void ensure_kv_capacity(int needed_tokens);
+    void reclaim_kv_chunks(int keep_chunks = 1);
     void load_optional_adapters();
     void alloc_spec_checkpoints(int want_slots);
     void load_mtp();
@@ -613,6 +644,7 @@ private:
                       int32_t* out_greedy_id = nullptr, float* out_greedy_prob = nullptr,
                       TopKLogitPair* out_topk32 = nullptr);
     void rollback_recurrent_to_ckpt(int ckpt_idx);
+    void commit_deferred_recurrent(int accepted, int cur_k);
     bool xlayer_pf_runtime_ = true;
 };
 

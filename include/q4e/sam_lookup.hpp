@@ -68,8 +68,12 @@ public:
     int lookup(const std::vector<int32_t>& hist, int32_t cur_tok,
                int max_drafts, int32_t* out_drafts,
                const std::function<bool(int32_t)>& is_stop,
-               bool mtp_active) {
+               bool mtp_active,
+               int* out_match_len = nullptr,
+               bool* out_rep2 = nullptr) {
         sync(hist);
+        if (out_match_len) *out_match_len = 0;
+        if (out_rep2) *out_rep2 = false;
         const int H = (int)hist.size();
         if (H < 4 || max_drafts < 2) return 0;
 
@@ -144,7 +148,107 @@ public:
             out_drafts[cnt++] = dt;
             if (is_stop(dt)) break;
         }
-        return (cnt >= 2) ? cnt : 0;
+        if (cnt < 2) return 0;
+        if (out_match_len) *out_match_len = best_len;
+        if (out_rep2) *out_rep2 = (rep2_p >= 0);
+        return cnt;
+    }
+
+    // Gun 2: Hybrid DFlash2 + Suffix Relay Stitching.
+    // Matches the tail of virtual sequence (hist || chain[0..chain_len-1]) against hist
+    // (where chain[0] = anchor next_tok, chain[1..cur_k] = DFlash2 draft tokens) and copies
+    // continuation tokens directly onto the end of the DFlash2 draft in O(1) (~0.5 us)!
+    int lookup_relay(const std::vector<int32_t>& hist,
+                     const int32_t* chain, int chain_len,
+                     int max_ext, int32_t* out_ext,
+                     const std::function<bool(int32_t)>& is_stop,
+                     int min_match = 6,
+                     int* out_match_len = nullptr,
+                     bool* out_rep2 = nullptr) {
+        sync(hist);
+        if (out_match_len) *out_match_len = 0;
+        if (out_rep2) *out_rep2 = false;
+        const int H = (int)hist.size();
+        const int L = H + chain_len;
+        if (H < 4 || chain_len < 2 || L < 4 || max_ext < 2) return 0;
+
+        auto tok_at = [&](int idx) -> int32_t {
+            return (idx < H) ? hist[idx] : chain[idx - H];
+        };
+
+        const int32_t a0 = tok_at(L - 4);
+        const int32_t a1 = tok_at(L - 3);
+        const int32_t a2 = tok_at(L - 2);
+        const int32_t a3 = tok_at(L - 1);
+        const uint16_t h = hash4(a0, a1, a2, a3);
+        const int lo = std::max(3, H - kWindow);
+
+        int best_p   = -1;
+        int best_len = 0;
+
+        struct ContEntry { int32_t t1; int32_t t2; int first_p; int count; };
+        ContEntry conts[8];
+        int n_conts = 0;
+        int rep2_p  = -1;
+
+        int steps = 0;
+        for (int p = head_[h]; p >= lo && steps < kMaxChain; p = prev_pos_[p & kWinMask], ++steps) {
+            if (p + 2 >= L) continue;
+            if (hist[p] != a3 || hist[p - 1] != a2 || hist[p - 2] != a1 || hist[p - 3] != a0) {
+                continue;
+            }
+            int k = 4;
+            const int max_k = std::min({16, p + 1, L});
+            while (k < max_k && hist[p - k] == tok_at(L - 1 - k)) {
+                ++k;
+            }
+            if (k > best_len) {
+                best_len = k;
+                best_p   = p;
+            }
+
+            const int32_t t1 = tok_at(p + 1);
+            const int32_t t2 = tok_at(p + 2);
+            int found = -1;
+            for (int c = 0; c < n_conts; ++c) {
+                if (conts[c].t1 == t1 && conts[c].t2 == t2) {
+                    found = c;
+                    break;
+                }
+            }
+            if (found >= 0) {
+                conts[found].count++;
+                if (conts[found].count == 2 && rep2_p < 0) {
+                    rep2_p = conts[found].first_p;
+                }
+            } else if (n_conts < 8) {
+                conts[n_conts++] = {t1, t2, p, 1};
+            }
+        }
+
+        // Buckwell-strict high-confidence gate: require exact >= min_match (default 6-gram) match!
+        // Prevents 4/5-gram prose/ZH false positives that waste cold experts.
+        int chosen_p = -1;
+        if (best_len >= min_match) {
+            chosen_p = best_p;
+        } else if (min_match <= 5 && best_len >= 5 && rep2_p >= 0) {
+            chosen_p = best_p;
+        }
+        if (chosen_p < 0) return 0;
+
+        const int avail = std::min(max_ext, L - (chosen_p + 1));
+        if (avail < 2) return 0;
+
+        int cnt = 0;
+        for (int i = 0; i < avail; ++i) {
+            int32_t dt = tok_at(chosen_p + 1 + i);
+            out_ext[cnt++] = dt;
+            if (is_stop(dt)) break;
+        }
+        if (cnt < 2) return 0;
+        if (out_match_len) *out_match_len = best_len;
+        if (out_rep2) *out_rep2 = (rep2_p >= 0);
+        return cnt;
     }
 
 private:

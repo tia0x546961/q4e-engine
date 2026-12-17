@@ -16,7 +16,8 @@ namespace q4e {
 static constexpr int MAX_DFLASH_B   = 8;
 static constexpr int DFLASH_KV_RING = 4096; // Power-of-2 >= sliding_window (2048) + MAX_DFLASH_B
 static constexpr int DFLASH_KV_MASK = DFLASH_KV_RING - 1;
-static constexpr int DFLASH_SPLITS  = 16;
+static constexpr int DFLASH_SPLITS       = 16;
+static constexpr int DFLASH_SHORT_CHUNKS = 52; // 2x 26 SMs on Blackwell sm_120a (0 wave tail!)
 
 struct DFlash2Config {
     int   hidden_size             = 2048;

@@ -29,6 +29,8 @@ target_link_libraries(q4e_core PUBLIC Threads::Threads)
 
 add_library(q4e_engine STATIC
     src/cuda_kernels.cu
+    src/dec_tc_kernels.cu
+    src/vhead_kernels.cu
     src/dflash2_kernels.cu
     src/dflash2.cpp
     src/engine.cpp

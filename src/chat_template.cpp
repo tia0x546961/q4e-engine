@@ -69,16 +69,18 @@ void extract_tool_schema(const Json& fn_obj, ToolSchemaMap& schemas) {
     }
 }
 
-std::string reasoning_instruction_for_effort(std::string effort) {
+std::string normalize_reasoning_effort(std::string effort, bool enable_thinking) {
+    if (!enable_thinking) return "off";
     for (char& c : effort) c = (char)std::tolower((unsigned char)c);
-    if (effort == "high" || effort == "max" || effort == "xhigh" || effort.empty()) {
-        return "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.";
-    }
-    if (effort == "low" || effort == "minimal") {
-        return "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.";
-    }
-    // "medium" -> no extra prefix (matches chat_template.jinja)
-    return "";
+    if (effort == "off" || effort == "none" || effort == "disabled") return "off";
+    if (effort == "low" || effort == "minimal" || effort == "medium") return "low";
+    if (effort == "xhigh" || effort == "max") return "xhigh";
+    // Official Qwen4 chat_template supports only ('xhigh', 'high', 'low', 'off'), defaulting to 'high'.
+    return "high";
+}
+
+std::string reasoning_instruction_for_effort(const std::string& normalized_effort) {
+    return "Reasoning effort is set to " + normalized_effort + ".";
 }
 
 void append_tools_system_block(std::string& out,
@@ -217,7 +219,7 @@ RenderedPrompt render_openai_prompt(const Json& req) {
     res.enable_thinking = true;
 
     // 1. Resolve enable_thinking + reasoning_effort
-    std::string effort = "xhigh";
+    std::string effort = "high";
     if (const Json* kwargs = req.find("chat_template_kwargs"); kwargs && kwargs->is_object()) {
         if (const Json* et = kwargs->find("enable_thinking"); et && et->is_bool()) {
             res.enable_thinking = et->as_bool();
@@ -239,13 +241,10 @@ RenderedPrompt render_openai_prompt(const Json& req) {
         }
     }
 
-    std::string effort_lc = effort;
-    for (char& c : effort_lc) c = (char)std::tolower((unsigned char)c);
-    if (effort_lc == "off" || effort_lc == "none" || effort_lc == "disabled") {
-        res.enable_thinking = false;
-    }
+    std::string normalized_effort = normalize_reasoning_effort(effort, res.enable_thinking);
+    res.enable_thinking = (normalized_effort != "off");
 
-    std::string reasoning_instructions = res.enable_thinking ? reasoning_instruction_for_effort(effort_lc) : "";
+    std::string reasoning_instructions = reasoning_instruction_for_effort(normalized_effort);
 
     // 2. Collect tools & schemas
     std::vector<Json> openai_tools;
@@ -385,7 +384,7 @@ RenderedPrompt render_anthropic_prompt(const Json& req) {
     res.enable_thinking = true;
 
     // 1. Resolve thinking / effort from Anthropic request fields
-    std::string effort = "xhigh";
+    std::string effort = "high";
     if (const Json* th = req.find("thinking"); th && th->is_object()) {
         if (const Json* tj = th->find("type"); tj && tj->is_string()) {
             const std::string& tt = tj->as_string();
@@ -397,9 +396,9 @@ RenderedPrompt render_anthropic_prompt(const Json& req) {
         }
         if (const Json* bt = th->find("budget_tokens"); bt && bt->is_number()) {
             int64_t b = bt->as_int();
-            if (b > 0 && b <= 2048) effort = "low";
-            else if (b > 2048 && b <= 8192) effort = "medium";
-            else if (b > 8192) effort = "xhigh";
+            if (b > 0 && b <= 4096) effort = "low";
+            else if (b > 4096 && b <= 16384) effort = "high";
+            else if (b > 16384) effort = "xhigh";
         }
     }
     if (const Json* oc = req.find("output_config"); oc && oc->is_object()) {
@@ -410,12 +409,9 @@ RenderedPrompt render_anthropic_prompt(const Json& req) {
     if (const Json* re = req.find("reasoning_effort"); re && re->is_string()) {
         effort = re->as_string();
     }
-    std::string effort_lc = effort;
-    for (char& c : effort_lc) c = (char)std::tolower((unsigned char)c);
-    if (effort_lc == "off" || effort_lc == "none" || effort_lc == "disabled") {
-        res.enable_thinking = false;
-    }
-    std::string reasoning_instructions = res.enable_thinking ? reasoning_instruction_for_effort(effort_lc) : "";
+    std::string normalized_effort = normalize_reasoning_effort(effort, res.enable_thinking);
+    res.enable_thinking = (normalized_effort != "off");
+    std::string reasoning_instructions = reasoning_instruction_for_effort(normalized_effort);
 
     // 2. Convert Anthropic tools -> OpenAI function tool JSON for Qwen4 <tools> block
     std::vector<Json> openai_tools;
@@ -613,6 +609,10 @@ size_t Qwen4StreamParser::trailing_prefix_match(std::string_view s, std::string_
 
 void Qwen4StreamParser::feed(std::string_view raw_bytes, std::vector<StreamDelta>& out) {
     if (raw_bytes.empty()) return;
+    if (!utf8_buf_.empty() && (((unsigned char)raw_bytes[0] & 0xC0) != 0x80)) {
+        // Previous buffered UTF-8 sequence was interrupted (e.g. forced </think>); drop orphaned bytes
+        utf8_buf_.clear();
+    }
     utf8_buf_.append(raw_bytes.data(), raw_bytes.size());
 
     // Find longest complete valid UTF-8 prefix (hold back incomplete trailing multi-byte char)
@@ -732,17 +732,16 @@ void Qwen4StreamParser::process_valid_utf8(std::string_view chunk, std::vector<S
     }
 }
 
-void Qwen4StreamParser::finish(std::vector<StreamDelta>& out) {
-    if (!utf8_buf_.empty()) {
-        buf_ += utf8_buf_;
-        utf8_buf_.clear();
-    }
+void Qwen4StreamParser::finish(std::vector<StreamDelta>& out, bool truncated) {
+    // Drop any incomplete trailing multi-byte UTF-8 fragment to keep emitted JSON valid UTF-8.
+    utf8_buf_.clear();
     if (state_ == State::InToolCall) {
         tc_buf_ += buf_;
         buf_.clear();
         if (!tc_buf_.empty()) {
             ParsedToolCall tc;
-            if (parse_tool_call_block(tc_buf_, tc)) {
+            // Never emit an unclosed <tool_call> as a valid tool call when cut off by max_tokens.
+            if (!truncated && parse_tool_call_block(tc_buf_, tc)) {
                 out.push_back(StreamDelta{DeltaKind::ToolCall, "", std::move(tc)});
             } else {
                 out.push_back(StreamDelta{DeltaKind::Text, "<tool_call>" + tc_buf_, {}});
@@ -790,12 +789,12 @@ bool Qwen4StreamParser::parse_tool_call_block(std::string_view body, ParsedToolC
             if (p_start == std::string_view::npos) break;
             size_t k_start = p_start + 11;
             size_t k_end = params_area.find('>', k_start);
-            if (k_end == std::string_view::npos) break;
+            if (k_end == std::string_view::npos) return false;
             std::string key = trim_ws(params_area.substr(k_start, k_end - k_start));
 
             size_t v_start = k_end + 1;
             size_t v_end = params_area.find("</parameter>", v_start);
-            if (v_end == std::string_view::npos) break;
+            if (v_end == std::string_view::npos) return false;
 
             std::string_view raw_val = params_area.substr(v_start, v_end - v_start);
             // Strip exactly one leading '\n' (or "\r\n") and one trailing '\n' (or "\r\n") added by template

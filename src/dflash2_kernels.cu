@@ -1076,6 +1076,261 @@ dflash_shortlist_q4_0_gemm_kernel(
     }
 }
 
+// 12b. Stage 4.1: Fused Blackwell sm_120a INT8 TC Q4_0 Shortlist + Warp-Bitonic Top-32 (0 DRAM logits write/read!)
+__device__ __forceinline__ bool df_better_pair(float va, int32_t ia, float vb, int32_t ib) {
+    return (va > vb) || (va == vb && ia >= 0 && (ib < 0 || ia < ib));
+}
+
+__device__ __forceinline__ void df_bitonic_sort32(float& v, int32_t& id, int lane, bool final_asc) {
+    #pragma unroll
+    for (int k = 2; k <= 32; k <<= 1) {
+        const bool want_desc = final_asc ? ((lane & k) != 0) : ((lane & k) == 0);
+        #pragma unroll
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            const float   ov = __shfl_xor_sync(0xFFFFFFFFu, v, j);
+            const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, id, j);
+            const bool is_hi = ((lane & j) != 0);
+            const bool keep_better = (want_desc != is_hi);
+            const bool swap = keep_better ? df_better_pair(ov, oi, v, id) : df_better_pair(v, id, ov, oi);
+            if (swap) { v = ov; id = oi; }
+        }
+    }
+}
+
+__device__ __forceinline__ void df_bitonic_merge32_desc(float& v, int32_t& id, int lane) {
+    #pragma unroll
+    for (int j = 16; j > 0; j >>= 1) {
+        const float   ov = __shfl_xor_sync(0xFFFFFFFFu, v, j);
+        const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, id, j);
+        const bool is_hi = ((lane & j) != 0);
+        const bool swap = is_hi ? df_better_pair(v, id, ov, oi) : df_better_pair(ov, oi, v, id);
+        if (swap) { v = ov; id = oi; }
+    }
+}
+
+// Merges 32 unsorted candidates (cv, ci) into descending top-32 (top_v, top_i) with 1-cycle ballot fast-skip!
+__device__ __forceinline__ void df_warp_top32_merge_unsorted(
+    float& top_v, int32_t& top_i, float cv, int32_t ci, int lane) {
+    const float thresh = __shfl_sync(0xFFFFFFFFu, top_v, 31);
+    if (__ballot_sync(0xFFFFFFFFu, cv > thresh || (cv == thresh && ci >= 0)) == 0u) return;
+    df_bitonic_sort32(cv, ci, lane, /*final_asc=*/true);
+    if (df_better_pair(cv, ci, top_v, top_i)) {
+        top_v = cv;
+        top_i = ci;
+    }
+    df_bitonic_merge32_desc(top_v, top_i, lane);
+}
+
+// Merges 32 ALREADY-DESCENDING candidates (cv, ci) into descending top-32 (top_v, top_i) in 6 shuffles!
+__device__ __forceinline__ void df_warp_top32_merge_desc_batch(
+    float& top_v, int32_t& top_i, float cv, int32_t ci, int lane) {
+    const float thresh = __shfl_sync(0xFFFFFFFFu, top_v, 31);
+    const float cmax   = __shfl_sync(0xFFFFFFFFu, cv, 0);
+    if (cmax < thresh) return;
+    const float   rv = __shfl_sync(0xFFFFFFFFu, cv, 31 - lane);
+    const int32_t ri = __shfl_sync(0xFFFFFFFFu, ci, 31 - lane);
+    if (df_better_pair(rv, ri, top_v, top_i)) {
+        top_v = rv;
+        top_i = ri;
+    }
+    df_bitonic_merge32_desc(top_v, top_i, lane);
+}
+
+__device__ __forceinline__ void df_transpose4x4_lanes(
+    uint32_t v0, uint32_t v1, uint32_t v2, uint32_t v3, int t,
+    uint32_t& w0, uint32_t& w1, uint32_t& w2, uint32_t& w3) {
+    const uint32_t p0 = (t & 1) ? v0 : v1;
+    const uint32_t p1 = (t & 1) ? v2 : v3;
+    const uint32_t q0 = __shfl_xor_sync(0xFFFFFFFFu, p0, 1);
+    const uint32_t q1 = __shfl_xor_sync(0xFFFFFFFFu, p1, 1);
+    const uint32_t a0 = (t & 1) ? q0 : v0;
+    const uint32_t a1 = (t & 1) ? v1 : q0;
+    const uint32_t a2 = (t & 1) ? q1 : v2;
+    const uint32_t a3 = (t & 1) ? v3 : q1;
+    const uint32_t r0 = (t & 2) ? a0 : a2;
+    const uint32_t r1 = (t & 2) ? a1 : a3;
+    const uint32_t s0 = __shfl_xor_sync(0xFFFFFFFFu, r0, 2);
+    const uint32_t s1 = __shfl_xor_sync(0xFFFFFFFFu, r1, 2);
+    w0 = (t & 2) ? s0 : a0;
+    w1 = (t & 2) ? s1 : a1;
+    w2 = (t & 2) ? a2 : s0;
+    w3 = (t & 2) ? a3 : s1;
+}
+
+__device__ __forceinline__ uint32_t df_ld_u32_2b(const uint8_t* p) {
+    const uint16_t* p16 = reinterpret_cast<const uint16_t*>(p);
+    return (uint32_t)__ldg(p16) | ((uint32_t)__ldg(p16 + 1) << 16);
+}
+
+template <int GAMMA>
+__global__ void __launch_bounds__(256, 2)
+dflash_shortlist_q4_tc_topk_stage1_kernel(
+    const BlockQ4_0* __restrict__ W_q4,
+    const DFlashQ8_1* __restrict__ X_q8,
+    TopKLogitPair* __restrict__ cand_out,
+    int shortlist_k, float mult, float softcap) {
+    const int tid  = (int)threadIdx.x; // 0..255 (8 warps)
+    const int wid  = tid >> 5;         // 0..7
+    const int lane = tid & 31;
+    const int g    = lane >> 2;        // 0..7
+    const int t    = lane & 3;         // 0..3
+
+    // Bank-conflict-free layout: sm_xlo[b][g][t] -> word (b*32 + lane) hits lane's unique bank!
+    __shared__ uint32_t sm_xlo[64][8][4];
+    __shared__ uint32_t sm_xhi[64][8][4];
+    __shared__ float    sm_xd[64][8];
+    __shared__ float    sm_tile[GAMMA][128];
+
+    for (int idx = tid; idx < 64 * 32; idx += 256) {
+        const int b   = idx >> 5;
+        const int tok = (idx >> 2) & 7;
+        const int tt  = idx & 3;
+        if (tok < GAMMA) {
+            const DFlashQ8_1* xb = X_q8 + (size_t)tok * 64 + b;
+            sm_xlo[b][tok][tt] = *reinterpret_cast<const uint32_t*>(xb->qs + tt * 4);
+            sm_xhi[b][tok][tt] = *reinterpret_cast<const uint32_t*>(xb->qs + 16 + tt * 4);
+            if (tt == 0) sm_xd[b][tok] = xb->d;
+        } else {
+            sm_xlo[b][tok][tt] = 0u;
+            sm_xhi[b][tok][tt] = 0u;
+            if (tt == 0) sm_xd[b][tok] = 0.0f;
+        }
+    }
+    __syncthreads();
+
+    float   top_v = -FLT_MAX;
+    int32_t top_i = -1;
+
+    const float inv_sc = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
+    const int n_tiles_128 = (shortlist_k + 127) >> 7;
+    const int col0 = 2 * t;
+    const int col1 = col0 + 1;
+    const int lr0  = wid * 16 + g;
+    const int lr1  = lr0 + 8;
+
+    for (int tile = (int)blockIdx.x; tile < n_tiles_128; tile += DFLASH_SHORT_CHUNKS) {
+        const int r_tile = tile << 7;
+        const int r0     = r_tile + wid * 16;
+        const int row0   = r0 + g;
+        const int row1   = r0 + g + 8;
+        const bool ok0   = (row0 < shortlist_k);
+        const bool ok1   = (row1 < shortlist_k);
+        const BlockQ4_0* w_row0 = W_q4 + (size_t)(ok0 ? row0 : (shortlist_k - 1)) * 64;
+        const BlockQ4_0* w_row1 = W_q4 + (size_t)(ok1 ? row1 : (shortlist_k - 1)) * 64;
+
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+
+        // Coalesced 4-block load (4 lanes x 18B = 72 contiguous bytes/row!) + 4-shuffle in-register transpose!
+        #pragma unroll 2
+        for (int b = 0; b < 64; b += 4) {
+            const BlockQ4_0* wb0 = w_row0 + b + t;
+            const BlockQ4_0* wb1 = w_row1 + b + t;
+            const float my_d0 = df_fp16_to_f32(__ldg(&wb0->d));
+            const float my_d1 = df_fp16_to_f32(__ldg(&wb1->d));
+
+            uint32_t q0_k[4], q1_k[4];
+            df_transpose4x4_lanes(
+                df_ld_u32_2b(wb0->qs + 0), df_ld_u32_2b(wb0->qs + 4),
+                df_ld_u32_2b(wb0->qs + 8), df_ld_u32_2b(wb0->qs + 12),
+                t, q0_k[0], q0_k[1], q0_k[2], q0_k[3]);
+            df_transpose4x4_lanes(
+                df_ld_u32_2b(wb1->qs + 0), df_ld_u32_2b(wb1->qs + 4),
+                df_ld_u32_2b(wb1->qs + 8), df_ld_u32_2b(wb1->qs + 12),
+                t, q1_k[0], q1_k[1], q1_k[2], q1_k[3]);
+
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float d0 = __shfl_sync(0xFFFFFFFFu, my_d0, g * 4 + k);
+                const float d1 = __shfl_sync(0xFFFFFFFFu, my_d1, g * 4 + k);
+                const uint32_t q4_0 = q0_k[k];
+                const uint32_t q4_1 = q1_k[k];
+
+                const uint32_t a0 = (((q4_0 & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
+                const uint32_t a2 = ((((q4_0 >> 4) & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
+                const uint32_t a1 = (((q4_1 & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
+                const uint32_t a3 = ((((q4_1 >> 4) & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
+
+                const uint32_t b0 = sm_xlo[b + k][g][t];
+                const uint32_t b1 = sm_xhi[b + k][g][t];
+
+                int c0, c1, c2, c3;
+                asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+                    : "=r"(c0), "=r"(c1), "=r"(c2), "=r"(c3)
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(0));
+
+                const float xd0 = sm_xd[b + k][col0];
+                const float xd1 = sm_xd[b + k][col1];
+                acc0 = fmaf(d0 * xd0, (float)c0, acc0);
+                acc1 = fmaf(d0 * xd1, (float)c1, acc1);
+                acc2 = fmaf(d1 * xd0, (float)c2, acc2);
+                acc3 = fmaf(d1 * xd1, (float)c3, acc3);
+            }
+        }
+
+        if (col0 < GAMMA) {
+            float v0 = ok0 ? (acc0 * mult) : -FLT_MAX;
+            float v2 = ok1 ? (acc2 * mult) : -FLT_MAX;
+            if (softcap > 0.0f) {
+                if (ok0) v0 = tanhf(v0 * inv_sc) * softcap;
+                if (ok1) v2 = tanhf(v2 * inv_sc) * softcap;
+            }
+            sm_tile[col0][lr0] = v0;
+            sm_tile[col0][lr1] = v2;
+        }
+        if (col1 < GAMMA) {
+            float v1 = ok0 ? (acc1 * mult) : -FLT_MAX;
+            float v3 = ok1 ? (acc3 * mult) : -FLT_MAX;
+            if (softcap > 0.0f) {
+                if (ok0) v1 = tanhf(v1 * inv_sc) * softcap;
+                if (ok1) v3 = tanhf(v3 * inv_sc) * softcap;
+            }
+            sm_tile[col1][lr0] = v1;
+            sm_tile[col1][lr1] = v3;
+        }
+        __syncthreads();
+
+        // Warps 0..GAMMA-1 merge all 128 new logits for their assigned token in parallel (0 barriers!)
+        if (wid < GAMMA) {
+            #pragma unroll
+            for (int seg = 0; seg < 4; ++seg) {
+                const int local_r = seg * 32 + lane;
+                const int gi      = r_tile + local_r;
+                const float cv    = (gi < shortlist_k) ? sm_tile[wid][local_r] : -FLT_MAX;
+                const int32_t ci  = (gi < shortlist_k) ? gi : -1;
+                df_warp_top32_merge_unsorted(top_v, top_i, cv, ci, lane);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (wid < GAMMA) {
+        TopKLogitPair* dst = cand_out + (size_t)(wid * DFLASH_SHORT_CHUNKS + (int)blockIdx.x) * K_TOPK_FAST;
+        dst[lane] = {top_v, top_i};
+    }
+}
+
+__global__ void dflash_short_topk32_bitonic_stage2_kernel(
+    const TopKLogitPair* __restrict__ cand_in,
+    const int32_t* __restrict__ d_short_ids,
+    TopKLogitPair* __restrict__ out,
+    int n_chunks) {
+    const int m    = (int)blockIdx.x;
+    const int lane = (int)threadIdx.x; // 0..31 (1 warp/token!)
+    const TopKLogitPair* src = cand_in + (size_t)m * n_chunks * K_TOPK_FAST;
+
+    TopKLogitPair p0 = src[lane];
+    float   top_v = p0.val;
+    int32_t top_i = p0.id;
+
+    for (int c = 1; c < n_chunks; ++c) {
+        TopKLogitPair p = src[(size_t)c * K_TOPK_FAST + lane];
+        df_warp_top32_merge_desc_batch(top_v, top_i, p.val, p.id, lane);
+    }
+
+    const int32_t real_id = (top_i >= 0) ? __ldg(d_short_ids + top_i) : 0;
+    out[(size_t)m * K_TOPK_FAST + lane] = {top_v, real_id};
+}
+
 // 13. Fast L2-Hot Top-32 Extractor over K_short with Direct Mapping through `d_short_ids`!
 __global__ void dflash_short_topk32_stage1_kernel(
     const float* __restrict__ logits, int V_short, TopKLogitPair* __restrict__ cand_out) {
@@ -1418,6 +1673,24 @@ void gpu_dflash_shortlist_lm_head_topk32(
     float* d_short_logits_scratch, TopKLogitPair* d_cand_scratch, TopKLogitPair* d_topk_out,
     int gamma, int shortlist_k, float multiplier, float softcap, cudaStream_t stream) {
     if (gamma <= 0 || shortlist_k <= 0) return;
+    static const bool use_tc_fused = [] {
+        const char* e = std::getenv("Q4E_DF_SHORT_TC");
+        return (!e || !*e) ? true : (std::atoi(e) != 0);
+    }();
+    if (use_tc_fused && gamma >= 3) {
+        switch (gamma) {
+            case 1: dflash_shortlist_q4_tc_topk_stage1_kernel<1><<<DFLASH_SHORT_CHUNKS, 256, 0, stream>>>(d_short_q4, d_pred_h_q8, d_cand_scratch, shortlist_k, multiplier, softcap); break;
+            case 2: dflash_shortlist_q4_tc_topk_stage1_kernel<2><<<DFLASH_SHORT_CHUNKS, 256, 0, stream>>>(d_short_q4, d_pred_h_q8, d_cand_scratch, shortlist_k, multiplier, softcap); break;
+            case 3: dflash_shortlist_q4_tc_topk_stage1_kernel<3><<<DFLASH_SHORT_CHUNKS, 256, 0, stream>>>(d_short_q4, d_pred_h_q8, d_cand_scratch, shortlist_k, multiplier, softcap); break;
+            case 4: dflash_shortlist_q4_tc_topk_stage1_kernel<4><<<DFLASH_SHORT_CHUNKS, 256, 0, stream>>>(d_short_q4, d_pred_h_q8, d_cand_scratch, shortlist_k, multiplier, softcap); break;
+            case 5: dflash_shortlist_q4_tc_topk_stage1_kernel<5><<<DFLASH_SHORT_CHUNKS, 256, 0, stream>>>(d_short_q4, d_pred_h_q8, d_cand_scratch, shortlist_k, multiplier, softcap); break;
+            case 6: dflash_shortlist_q4_tc_topk_stage1_kernel<6><<<DFLASH_SHORT_CHUNKS, 256, 0, stream>>>(d_short_q4, d_pred_h_q8, d_cand_scratch, shortlist_k, multiplier, softcap); break;
+            default: dflash_shortlist_q4_tc_topk_stage1_kernel<7><<<DFLASH_SHORT_CHUNKS, 256, 0, stream>>>(d_short_q4, d_pred_h_q8, d_cand_scratch, shortlist_k, multiplier, softcap); break;
+        }
+        dflash_short_topk32_bitonic_stage2_kernel<<<gamma, 32, 0, stream>>>(
+            d_cand_scratch, d_short_ids, d_topk_out, DFLASH_SHORT_CHUNKS);
+        return;
+    }
     int g_gemm = (shortlist_k + 7) / 8;
     switch (gamma) {
         case 1: dflash_shortlist_q4_0_gemm_kernel<1><<<g_gemm, 128, 0, stream>>>(d_short_q4, d_pred_h_q8, d_short_logits_scratch, shortlist_k, multiplier, softcap); break;
