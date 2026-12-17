@@ -1,5 +1,7 @@
 # q4e-engine
 
+**English** | [简体中文](README.zh-CN.md)
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![C++23](https://img.shields.io/badge/C%2B%2B-23-00599C.svg)](#requirements--build)
 [![CUDA](https://img.shields.io/badge/CUDA-13.x%20(sm__120a)-76B900.svg)](#requirements--build)
